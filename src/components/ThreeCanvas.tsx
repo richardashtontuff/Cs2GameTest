@@ -17,6 +17,9 @@ import {
 import { soundManager } from '../utils/audio';
 import { cloneModelObject } from '../utils/modelClone';
 import type { CampCollisionBounds, CampResult } from '../world/LumberCamp';
+import { buildCampCollisionBounds } from '../world/LumberCamp';
+import { boundingBoxOverrides } from '../world/BoundingBoxOverrides';
+import { BoundingBoxEditor } from '../world/BoundingBoxEditor';
 import { createAtmosphere, ATMOSPHERE_PRESETS } from '../world/Atmosphere';
 import { loadAuthoredTextures } from '../world/TextureLoader';
 import { RaytracedLightingPipeline } from '../world/RaytracedLightingPipeline';
@@ -614,6 +617,37 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
   const physicsWorldRef = useRef<PhysicsWorld | null>(null);
   const campRef = useRef<CampResult | null>(null);
   const campCollisionBoundsRef = useRef<CampCollisionBounds[]>([]);
+  const boundsEditorRef = useRef<BoundingBoxEditor | null>(null);
+  const [boundsEditEnabled, setBoundsEditEnabled] = useState(
+    () => typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('editBounds') === '1'
+  );
+  const boundsEditEnabledRef = useRef(boundsEditEnabled);
+  boundsEditEnabledRef.current = boundsEditEnabled;
+  const [selectedBoundsSource, setSelectedBoundsSource] = useState<string | null>(null);
+  const [boundsEditMode, setBoundsEditMode] = useState<'translate' | 'rotate' | 'scale'>('translate');
+  const boundsEditModeRef = useRef(boundsEditMode);
+  boundsEditModeRef.current = boundsEditMode;
+  const [boundsLogMessage, setBoundsLogMessage] = useState<string | null>(null);
+
+  /**
+   * Rebuild the Rapier static colliders from the current arena ledges plus camp prop
+   * bounds (with any hand-edited bounding-box overrides applied). Called whenever the
+   * world loads, the arena resets, or a box is edited in the Studio bounds editor.
+   */
+  const refreshStaticColliders = () => {
+    const environment = boundingBoxOverrides.apply(campCollisionBoundsRef.current.map((bound) => ({
+      center: bound.center.clone(),
+      halfExtents: bound.halfExtents.clone(),
+      rotation: bound.rotation.clone(),
+      source: bound.source,
+      kind: bound.kind,
+    })));
+    physicsWorldRef.current?.setStaticWorldColliders(cratesRef.current, environment);
+    useEngineStore.getState().updateTelemetry({
+      bvhColliderCount:
+        physicsWorldRef.current?.getColliderCount() ?? cratesRef.current.length + environment.length + 2,
+    });
+  };
   const atmosphereRef = useRef<ReturnType<typeof createAtmosphere> | null>(null);
   const solidCollidersRef = useRef<THREE.Object3D[]>([]);
   const gemsRef = useRef<THREE.Mesh[]>([]);
@@ -776,11 +810,15 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
         scene.add(camp.root);
         campRef.current = camp;
         campCollisionBoundsRef.current = camp.collisionBounds;
-        physicsWorldRef.current?.setStaticWorldColliders(cratesRef.current, camp.collisionBounds);
-        if (physicsWorldRef.current) {
-          useEngineStore.getState().updateTelemetry({
-            bvhColliderCount: physicsWorldRef.current.getColliderCount(),
+        refreshStaticColliders();
+        if (modeRef.current === 'studio' && boundsEditEnabledRef.current) {
+          const editor = new BoundingBoxEditor(scene, camera, renderer.domElement, controls, () => {
+            refreshStaticColliders();
+            setSelectedBoundsSource(boundsEditorRef.current?.getSelectedSource() ?? null);
           });
+          editor.setBounds(camp.collisionBounds);
+          editor.setMode(boundsEditModeRef.current);
+          boundsEditorRef.current = editor;
         }
         void loadAuthoredTextures();
       })
@@ -805,9 +843,7 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
           return;
         }
         physicsWorldRef.current = pw;
-        if (cratesRef.current.length > 0 || campCollisionBoundsRef.current.length > 0) {
-          pw.setStaticWorldColliders(cratesRef.current, campCollisionBoundsRef.current);
-        }
+        refreshStaticColliders();
         pw.syncPlayerPosition(playerPosRef.current);
         useEngineStore.getState().updateTelemetry({
           physicsBackend: 'rapier-wasm',
@@ -1086,6 +1122,24 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
 
     const handleKeyDown = (e: KeyboardEvent) => {
       keysPressedRef.current[e.code] = true;
+
+      // Studio bounds-editor shortcuts (never active during gameplay).
+      const editor = boundsEditorRef.current;
+      if (modeRef.current === 'studio' && boundsEditEnabledRef.current && editor) {
+        if (e.code === 'KeyT') editor.setMode('translate');
+        else if (e.code === 'KeyY') editor.setMode('rotate');
+        else if (e.code === 'KeyU') editor.setMode('scale');
+        else if (e.code === 'KeyL') {
+          // Save log: console output + clipboard copy of every box's dimensions.
+          const report = editor.writeSaveLog();
+          setBoundsLogMessage(`${report.split('\n')[0]} — full log copied to clipboard & console`);
+          window.setTimeout(() => setBoundsLogMessage(null), 4000);
+        } else if (e.code === 'Escape') {
+          editor.select(null);
+          setSelectedBoundsSource(null);
+        }
+      }
+
       if (modeRef.current !== 'game') return;
 
       if (e.code === 'KeyV') {
@@ -2164,6 +2218,9 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
       resizeObserver?.disconnect();
       renderer.domElement.removeEventListener('webglcontextlost', handleContextLost);
       renderer.domElement.removeEventListener('webglcontextrestored', handleContextRestored);
+      boundsEditorRef.current?.dispose();
+      boundsEditorRef.current = null;
+      setSelectedBoundsSource(null);
       ledgeBatchedRef.current?.disposeBoundsTree?.();
       ledgeBatchedRef.current?.dispose();
       ledgeBatchedRef.current = null;
@@ -2352,7 +2409,7 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
         ledgeBatchedRef.current = ledgeBatch;
       }
 
-      physicsWorldRef.current?.setStaticWorldColliders(cratesRef.current, campCollisionBoundsRef.current);
+      refreshStaticColliders();
       physicsWorldRef.current?.syncPlayerPosition(playerPosRef.current);
       useEngineStore.getState().updateTelemetry({
         bvhReady: true,
@@ -2438,6 +2495,44 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
       controls.target.set(0, 1.2, 0);
     }
   }, [mode, gameResetNonce]);
+
+  // 3b. Keep the Studio bounds editor in sync with mode changes: entering studio creates
+  // it (when ?editBounds=1), leaving studio tears it down so gameplay never sees proxies.
+  useEffect(() => {
+    const scene = sceneRef.current;
+    const camera = cameraRef.current;
+    const controls = controlsRef.current;
+    const renderer = rendererRef.current;
+    if (!scene || !camera || !controls || !renderer) return;
+
+    if (mode === 'studio' && boundsEditEnabled) {
+      if (!boundsEditorRef.current) {
+        const camp = campRef.current;
+        if (!camp) return; // creation deferred to the camp-load callback
+        const editor = new BoundingBoxEditor(scene, camera, renderer.domElement, controls, () => {
+          refreshStaticColliders();
+          setSelectedBoundsSource(boundsEditorRef.current?.getSelectedSource() ?? null);
+        });
+        editor.setBounds(camp.collisionBounds);
+        editor.setMode(boundsEditMode);
+        boundsEditorRef.current = editor;
+      } else {
+        boundsEditorRef.current.group.visible = true;
+      }
+    } else if (mode !== 'studio') {
+      if (boundsEditorRef.current) {
+        boundsEditorRef.current.dispose();
+        boundsEditorRef.current = null;
+        setSelectedBoundsSource(null);
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, boundsEditEnabled]);
+
+  // 3c. Gizmo mode follows the toolbar/keyboard selection.
+  useEffect(() => {
+    boundsEditorRef.current?.setMode(boundsEditMode);
+  }, [boundsEditMode]);
 
   // 4. Mount / switch active 3D model, attach 3rd-person weapon to RightHand, and build animation action map
   useEffect(() => {
@@ -2658,6 +2753,59 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
   return (
     <div className="relative w-full h-full flex-1 overflow-hidden">
       <div ref={containerRef} className="w-full h-full cursor-crosshair" />
+
+      {/* Studio bounding-box editor overlay (3D viewer only, enabled via ?editBounds=1) */}
+      {mode === 'studio' && boundsEditEnabled && (
+        <div className="absolute bottom-6 left-1/2 z-40 -translate-x-1/2 rounded-xl border border-slate-700 bg-slate-900/90 px-4 py-3 text-xs text-slate-200 shadow-2xl backdrop-blur">
+          <div className="mb-2 flex items-center gap-2 font-semibold uppercase tracking-wide text-slate-400">
+            Bounding Box Editor
+            <span className="font-mono normal-case text-cyan-300">{selectedBoundsSource ?? 'click a wireframe box'}</span>
+          </div>
+          <div className="flex items-center gap-2">
+            {(['translate', 'rotate', 'scale'] as const).map((m) => (
+              <button
+                key={m}
+                onClick={() => setBoundsEditMode(m)}
+                className={`rounded-md px-3 py-1 font-medium capitalize transition-colors ${
+                  boundsEditMode === m ? 'bg-indigo-500 text-white' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                }`}
+              >
+                {m}
+              </button>
+            ))}
+            <button
+              onClick={() => {
+                const report = boundsEditorRef.current?.writeSaveLog() ?? boundingBoxOverrides.writeSaveLog(campCollisionBoundsRef.current);
+                setBoundsLogMessage(`${report.split('\n')[0]} — full log copied to clipboard & console`);
+                window.setTimeout(() => setBoundsLogMessage(null), 4000);
+              }}
+              className="rounded-md bg-emerald-600 px-3 py-1 font-medium text-white transition-colors hover:bg-emerald-500"
+              title="Log every bounding box's dimensions to the console and clipboard (shortcut: L)"
+            >
+              Save Log
+            </button>
+            <button
+              onClick={() => {
+                boundsEditorRef.current?.resetSelection();
+                refreshStaticColliders();
+                setSelectedBoundsSource(null);
+              }}
+              className="rounded-md bg-rose-700 px-3 py-1 font-medium text-white transition-colors hover:bg-rose-600"
+            >
+              Reset {selectedBoundsSource ? 'Box' : 'All'}
+            </button>
+          </div>
+          <div className="mt-2 text-[10px] text-slate-500">
+            T/Y/U gizmo mode · L save log (dimensions of all boxes → console + clipboard) · Esc deselect
+          </div>
+        </div>
+      )}
+
+      {boundsLogMessage && (
+        <div className="absolute top-20 left-1/2 z-50 -translate-x-1/2 rounded-lg border border-emerald-500/40 bg-slate-900/95 px-4 py-2 font-mono text-xs text-emerald-300 shadow-xl">
+          {boundsLogMessage}
+        </div>
+      )}
 
       <input
         type="file"

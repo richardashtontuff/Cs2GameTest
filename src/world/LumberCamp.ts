@@ -8,6 +8,7 @@ import { createTextureMarkers, MarkerHandle, SurfaceSlot } from './TexturePlaceh
 import { simplifyWorldObjects } from './PrimitiveWorld';
 import type { PrimitiveWorldReport } from './PrimitiveWorld';
 import { GAMEPLAY_WORLD_HALF_EXTENT } from './WorldBounds';
+import { boundingBoxOverrides } from './BoundingBoxOverrides';
 import {
   createBarrel,
   createBoulder,
@@ -95,6 +96,8 @@ const COLLISION_EXCLUDE_NAME = /ground|terrain|road|water|pond|lily|reed|vegetat
  * instance). Keeping parts independent avoids one broad box around a whole building;
  * world transforms, including rotation and per-instance transforms, are baked into each box.
  * Only explicitly non-solid scenery such as terrain, decals and foliage is omitted.
+ * Boxes whose `source` has a hand-edited override in the 3D viewer return the edited
+ * values, so designer tweaks flow straight into Rapier colliders on every rebuild.
  */
 export function buildCampCollisionBounds(root: THREE.Group): CampCollisionBounds[] {
   root.updateWorldMatrix(true, true);
@@ -162,7 +165,7 @@ export function buildCampCollisionBounds(root: THREE.Group): CampCollisionBounds
     }
     if (geometry) addBounds(geometry, object.matrixWorld, sourcePath, kind);
   });
-  return bounds;
+  return boundingBoxOverrides.apply(bounds);
 }
 
 interface DriftingLeaf {
