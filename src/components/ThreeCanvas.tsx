@@ -619,8 +619,9 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
   const campCollisionBoundsRef = useRef<CampCollisionBounds[]>([]);
   const boundsEditorRef = useRef<BoundingBoxEditor | null>(null);
   const [boundsEditEnabled, setBoundsEditEnabled] = useState(
-    () => typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('editBounds') === '1'
+    () => typeof window === 'undefined' || new URLSearchParams(window.location.search).get('editBounds') !== '0'
   );
+  const [collisionBoxCount, setCollisionBoxCount] = useState(0);
   const boundsEditEnabledRef = useRef(boundsEditEnabled);
   boundsEditEnabledRef.current = boundsEditEnabled;
   const [selectedBoundsSource, setSelectedBoundsSource] = useState<string | null>(null);
@@ -810,6 +811,7 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
         scene.add(camp.root);
         campRef.current = camp;
         campCollisionBoundsRef.current = camp.collisionBounds;
+        setCollisionBoxCount(camp.collisionBounds.length);
         refreshStaticColliders();
         if (modeRef.current === 'studio' && boundsEditEnabledRef.current) {
           const editor = new BoundingBoxEditor(scene, camera, renderer.domElement, controls, () => {
@@ -2092,7 +2094,7 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
         isWeaponHolsteredRef.current = false;
         if (characterGroupRef.current) characterGroupRef.current.visible = true;
         if (fpsWeaponRef.current) fpsWeaponRef.current.visible = false;
-        controls.enabled = true;
+        controls.enabled = !Boolean(boundsEditorRef.current?.isDragging);
         controls.update();
 
         if (mixerRef.current) {
@@ -2496,8 +2498,8 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
     }
   }, [mode, gameResetNonce]);
 
-  // 3b. Keep the Studio bounds editor in sync with mode changes: entering studio creates
-  // it (when ?editBounds=1), leaving studio tears it down so gameplay never sees proxies.
+  // 3b. Keep the Studio bounds editor in sync with mode changes: it is available by
+  // default in Studio (or can be hidden with ?editBounds=0), and never overlays gameplay.
   useEffect(() => {
     const scene = sceneRef.current;
     const camera = cameraRef.current;
@@ -2754,12 +2756,25 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
     <div className="relative w-full h-full flex-1 overflow-hidden">
       <div ref={containerRef} className="w-full h-full cursor-crosshair" />
 
-      {/* Studio bounding-box editor overlay (3D viewer only, enabled via ?editBounds=1) */}
+      {/* The editor is directly discoverable in 3D Studio; no query-string setup required. */}
+      {mode === 'studio' && (
+        <button
+          onClick={() => setBoundsEditEnabled((enabled) => !enabled)}
+          className="absolute right-4 top-4 z-40 rounded-lg border border-cyan-400/40 bg-slate-950/90 px-4 py-2 text-xs font-semibold text-cyan-100 shadow-xl backdrop-blur transition-colors hover:bg-slate-800"
+          title="Show or hide editable collision boxes for solid world objects"
+        >
+          {boundsEditEnabled ? `Collision Editor · ${collisionBoxCount} boxes` : 'Edit Collisions'}
+        </button>
+      )}
+
       {mode === 'studio' && boundsEditEnabled && (
         <div className="absolute bottom-6 left-1/2 z-40 -translate-x-1/2 rounded-xl border border-slate-700 bg-slate-900/90 px-4 py-3 text-xs text-slate-200 shadow-2xl backdrop-blur">
           <div className="mb-2 flex items-center gap-2 font-semibold uppercase tracking-wide text-slate-400">
             Bounding Box Editor
             <span className="font-mono normal-case text-cyan-300">{selectedBoundsSource ?? 'click a wireframe box'}</span>
+          </div>
+          <div className="mb-2 text-[10px] text-slate-400">
+            {collisionBoxCount} solid-object boxes are editable here; terrain, foliage, and decorative non-colliders are omitted.
           </div>
           <div className="flex items-center gap-2">
             {(['translate', 'rotate', 'scale'] as const).map((m) => (
@@ -2795,8 +2810,9 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
               Reset {selectedBoundsSource ? 'Box' : 'All'}
             </button>
           </div>
-          <div className="mt-2 text-[10px] text-slate-500">
-            T/Y/U gizmo mode · L save log (dimensions of all boxes → console + clipboard) · Esc deselect
+          <div className="mt-2 text-[10px] leading-relaxed text-slate-400">
+            Drag empty space to orbit · right-drag to pan · scroll to zoom. Drag a gizmo handle to edit the selected box.
+            <br />T/Y/U changes gizmo mode · L saves dimensions · Esc deselects. All solid-object boxes are cyan; selected is orange.
           </div>
         </div>
       )}
