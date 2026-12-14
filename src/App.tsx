@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { lazy, Suspense, useEffect, useState } from 'react';
 import {
   AppMode,
   CameraPerspective,
@@ -15,10 +15,38 @@ import { Navbar } from './components/Navbar';
 import { GuideModal } from './components/GuideModal';
 import { ModelInspector } from './components/ModelInspector';
 import { GameHUD } from './components/GameHUD';
-import { ThreeCanvas } from './components/ThreeCanvas';
 import { lightingPresets, createProceduralRobotModel, createSciFiFighterModel } from './utils/proceduralModels';
-import { loadChunkedFbxFromUrls } from './utils/modelLoader';
 import { soundManager } from './utils/audio';
+
+const ThreeCanvas = lazy(() =>
+  import('./components/ThreeCanvas').then((module) => ({ default: module.ThreeCanvas }))
+);
+
+class CanvasLoadBoundary extends React.Component<
+  { children: React.ReactNode },
+  { hasError: boolean }
+> {
+  state = { hasError: false };
+
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+
+  componentDidCatch(error: Error) {
+    console.error('Failed to render the 3D view:', error);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="absolute inset-0 grid place-items-center bg-slate-950 p-6 text-center text-slate-200">
+          <p>The 3D view failed to load. Check the browser console and refresh the page.</p>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 const INITIAL_GAME_STATE: GameState = {
   score: 0,
@@ -78,7 +106,9 @@ export default function App() {
   // Auto-load Running.fbx + Idle/Climbing/Jump/Strafe Right clips synced from github.com/richardashtontuff/CS2Game
   useEffect(() => {
     let cancelled = false;
-    loadChunkedFbxFromUrls(
+    void import('./utils/modelLoader').then(({ loadChunkedFbxFromUrls }) => {
+      if (cancelled) return;
+      return loadChunkedFbxFromUrls(
       ['/models/Running_part0.bin', '/models/Running_part1.bin', '/models/Running_part2.bin'],
       'Running.fbx',
       {
@@ -123,6 +153,10 @@ export default function App() {
         console.error('Failed to load repo FBX:', err);
         if (!cancelled) setInitialLoadingProgress(null);
       });
+    }).catch((err) => {
+      console.error('Failed to load model-loader module:', err);
+      if (!cancelled) setInitialLoadingProgress(null);
+    });
 
     return () => {
       cancelled = true;
@@ -183,8 +217,10 @@ export default function App() {
           </div>
         ) : (
           <>
-            {/* 3D WebGL Canvas Viewport */}
-            <ThreeCanvas
+            {/* Load the renderer as a separate chunk so app/UI startup is not blocked by the 3D engine. */}
+            <CanvasLoadBoundary>
+              <Suspense fallback={<div className="absolute inset-0 grid place-items-center bg-slate-950 text-slate-300">Preparing 3D scene…</div>}>
+                <ThreeCanvas
               mode={mode}
               cameraPerspective={cameraPerspective}
               onTogglePerspective={handleTogglePerspective}
@@ -207,7 +243,9 @@ export default function App() {
               gameState={gameState}
               gameResetNonce={gameResetNonce}
               initialLoadingProgress={initialLoadingProgress}
-            />
+                />
+              </Suspense>
+            </CanvasLoadBoundary>
 
             {/* Studio Mode Inspector Sidebar */}
             {mode === 'studio' && (

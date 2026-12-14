@@ -11,6 +11,7 @@ import {
   SMAAPreset,
   ToneMappingEffect,
   ToneMappingMode,
+  VignetteEffect,
 } from 'postprocessing';
 import { N8AOPostPass } from 'n8ao';
 import { InspectPass, LightingDiagnostics, LightingMode, QualityTier } from '../types';
@@ -534,6 +535,10 @@ uniform vec3 uPracticalPos[5];
 uniform vec3 uPracticalColor[5];
 uniform float uPracticalIntensity[5];
 uniform vec3 uSubjectPos;
+uniform int uProxyCount;
+uniform vec3 uProxyMin[16];
+uniform vec3 uProxyMax[16];
+uniform vec3 uProxyColor[16];
 uniform float uSampleCount;
 uniform float uIsStudio;
 uniform float uExposure;
@@ -639,18 +644,9 @@ HitInfo traceSceneProxy(vec3 ro, vec3 rd) {
 
   intersectSphere(ro, rd, uSubjectPos + vec3(0.0, 0.95, 0.0), 0.52, vec3(0.26, 0.28, 0.22), 0.7, best);
 
-  if (uIsStudio < 0.5) {
-    intersectBox(ro, rd, vec3(-7.4, 0.0, 0.6), vec3(-4.6, 1.8, 3.4), vec3(0.14, 0.18, 0.24), 0.55, best);
-    intersectBox(ro, rd, vec3(4.6, 0.0, 0.6), vec3(7.4, 2.4, 3.4), vec3(0.14, 0.18, 0.24), 0.55, best);
-    intersectBox(ro, rd, vec3(-2.5, 0.0, -7.7), vec3(2.5, 2.6, -4.3), vec3(0.14, 0.18, 0.24), 0.55, best);
-    intersectBox(ro, rd, vec3(-2.1, 0.0, -12.3), vec3(2.1, 4.2, -8.7), vec3(0.16, 0.20, 0.26), 0.55, best);
-    intersectBox(ro, rd, vec3(-13.7, 0.0, -9.7), vec3(-10.3, 2.2, -6.3), vec3(0.14, 0.18, 0.24), 0.55, best);
-    intersectBox(ro, rd, vec3(10.3, 0.0, -9.7), vec3(13.7, 2.8, -6.3), vec3(0.14, 0.18, 0.24), 0.55, best);
-    intersectBox(ro, rd, vec3(-3.0, 7.0, -3.0), vec3(3.0, 9.5, 3.0), vec3(0.28, 0.22, 0.16), 0.82, best);
-    intersectBox(ro, rd, vec3(-34.0, 0.0, 23.0), vec3(-26.0, 3.8, 29.0), vec3(0.32, 0.23, 0.15), 0.82, best);
-    intersectBox(ro, rd, vec3(-6.8, 0.0, -5.5), vec3(-3.6, 2.3, -2.7), vec3(0.26, 0.20, 0.16), 0.72, best);
-    intersectBox(ro, rd, vec3(20.0, 0.0, -27.0), vec3(28.0, 3.2, -21.0), vec3(0.30, 0.22, 0.16), 0.85, best);
-    intersectBox(ro, rd, vec3(-29.0, 0.0, -23.0), vec3(-23.0, 2.4, -17.0), vec3(0.34, 0.22, 0.14), 0.85, best);
+  for (int i = 0; i < 16; i++) {
+    if (i >= uProxyCount) break;
+    intersectBox(ro, rd, uProxyMin[i], uProxyMax[i], uProxyColor[i], 0.72, best);
   }
 
   return best;
@@ -724,7 +720,7 @@ void main() {
   vec3 ro = worldPos + worldN * 0.03;
   vec3 indirect = vec3(0.0);
 
-  for (int b = 0; b < 2; b++) {
+  for (int b = 0; b < 3; b++) {
     HitInfo h = traceSceneProxy(ro, bounceDir);
     if (h.t >= 119.0) {
       indirect += throughput * evalSkyRadiance(bounceDir) * 0.65;
@@ -972,6 +968,16 @@ function verifyGlslShaderStage(
   return linkLog;
 }
 
+interface RaySceneProxy {
+  min: THREE.Vector3;
+  max: THREE.Vector3;
+  center: THREE.Vector3;
+  color: THREE.Color;
+}
+
+const RAY_PROXY_EXCLUSIONS = /ground|terrain|road|water|pond|lily|reed|vegetation|foliage|needle|leaf|grass|weed|litter|decal|shadow|marker|wire|rope|particle|spark|puddle|sawdust|debris|chip|sky|backdrop|character|weapon|activecharacter|drone|gem/i;
+const MAX_RAY_PROXIES = 16;
+
 export class RaytracedLightingPipeline {
   private renderer: THREE.WebGLRenderer;
   private width: number;
@@ -1005,6 +1011,7 @@ export class RaytracedLightingPipeline {
   private bloomEffect: BloomEffect;
   private smaaEffect: SMAAEffect;
   private toneMappingEffect: ToneMappingEffect;
+  private vignetteEffect: VignetteEffect;
   private effectPass: EffectPass;
 
   private currentScale = 0.75;
@@ -1020,9 +1027,18 @@ export class RaytracedLightingPipeline {
   private invView = new THREE.Matrix4();
   private sunDir = new THREE.Vector3(0.4, 0.7, 0.5);
   private lastPresetKey = '';
+  private lastInspectPass: InspectPass = 'final';
   private lastSubjectPos = new THREE.Vector3();
   private lastSceneRef: THREE.Scene | null = null;
   private lastCameraRef: THREE.Camera | null = null;
+  private sceneProxyCandidates: RaySceneProxy[] = [];
+  private lastProxyChildCount = -1;
+  private selectedProxySignature = '';
+  private proxyScanFrame = -1;
+  private proxyCameraPosition = new THREE.Vector3();
+  private proxyMinArray = Array.from({ length: MAX_RAY_PROXIES }, () => new THREE.Vector3());
+  private proxyMaxArray = Array.from({ length: MAX_RAY_PROXIES }, () => new THREE.Vector3());
+  private proxyColorArray = Array.from({ length: MAX_RAY_PROXIES }, () => new THREE.Vector3());
 
   private practicalPosArr = Array.from({ length: 5 }, () => new THREE.Vector3());
   private practicalColArr = Array.from({ length: 5 }, () => new THREE.Color(0xffb45e));
@@ -1123,9 +1139,11 @@ void main() {
       this.createColorTarget(scaledW, scaledH),
       this.createColorTarget(scaledW, scaledH),
     ];
+    // Progressive samples are upscaled in the final composite; allocate at the selected
+    // quality tier rather than full device resolution to keep path mode within GPU budgets.
     this.pathTargets = [
-      this.createColorTarget(fullW, fullH),
-      this.createColorTarget(fullW, fullH),
+      this.createColorTarget(scaledW, scaledH),
+      this.createColorTarget(scaledW, scaledH),
     ];
 
     const glslVersion = renderer.capabilities.isWebGL2 ? THREE.GLSL3 : THREE.GLSL1;
@@ -1228,6 +1246,10 @@ void main() {
         uPracticalColor: { value: this.practicalColArr },
         uPracticalIntensity: { value: this.practicalIntArr },
         uSubjectPos: { value: new THREE.Vector3() },
+        uProxyCount: { value: 0 },
+        uProxyMin: { value: this.proxyMinArray },
+        uProxyMax: { value: this.proxyMaxArray },
+        uProxyColor: { value: this.proxyColorArray },
         uSampleCount: { value: 1 },
         uIsStudio: { value: 0 },
         uExposure: { value: 1.05 },
@@ -1288,13 +1310,17 @@ void main() {
     this.toneMappingEffect = new ToneMappingEffect({
       mode: ToneMappingMode.ACES_FILMIC,
     });
+    // A subtle lens falloff keeps the image grounded without stacking another full-screen
+    // render pass: EffectPass merges this with the existing HDR composite and tone mapper.
+    this.vignetteEffect = new VignetteEffect({ offset: 0.32, darkness: 0.16 });
 
     this.effectPass = new EffectPass(
       camera,
       this.hybridEffect,
       this.bloomEffect,
       this.smaaEffect,
-      this.toneMappingEffect
+      this.toneMappingEffect,
+      this.vignetteEffect
     );
     this.composer.addPass(this.effectPass);
 
@@ -1336,8 +1362,8 @@ void main() {
     const scaledW = Math.max(Math.floor(fullW * this.currentScale), 2);
     const scaledH = Math.max(Math.floor(fullH * this.currentScale), 2);
 
-    this.pathTargets[0].setSize(fullW, fullH);
-    this.pathTargets[1].setSize(fullW, fullH);
+    this.pathTargets[0].setSize(scaledW, scaledH);
+    this.pathTargets[1].setSize(scaledW, scaledH);
     this.giRawTarget.setSize(scaledW, scaledH);
     this.reflRawTarget.setSize(scaledW, scaledH);
     this.volTarget.setSize(scaledW, scaledH);
@@ -1386,6 +1412,84 @@ void main() {
       u.uOvercastBlend.value = p.overcastBlend;
       u.uNightBlend.value = p.nightBlend;
     }
+  }
+
+  private syncPathSceneProxies(scene: THREE.Scene, camera: THREE.Camera): void {
+    const rescan = this.lastProxyChildCount !== scene.children.length || this.frameIndex - this.proxyScanFrame >= 240;
+    if (rescan) {
+      const candidates: RaySceneProxy[] = [];
+      const worldBox = new THREE.Box3();
+      const instanceMatrix = new THREE.Matrix4();
+      const combinedMatrix = new THREE.Matrix4();
+      const addProxy = (geometry: THREE.BufferGeometry, matrix: THREE.Matrix4, color: THREE.Color) => {
+        if (!geometry.boundingBox) geometry.computeBoundingBox();
+        if (!geometry.boundingBox || geometry.boundingBox.isEmpty()) return;
+        worldBox.copy(geometry.boundingBox).applyMatrix4(matrix);
+        if (!Number.isFinite(worldBox.min.x + worldBox.min.y + worldBox.min.z + worldBox.max.x + worldBox.max.y + worldBox.max.z)) return;
+        const size = worldBox.getSize(new THREE.Vector3());
+        if (Math.max(size.x, size.y, size.z) > 22 || Math.max(size.x, size.y, size.z) < 0.12) return;
+        if (Math.min(size.x, size.y, size.z) < 0.035) return;
+        const half = size.multiplyScalar(0.5).max(new THREE.Vector3(0.06, 0.06, 0.06));
+        const center = worldBox.getCenter(new THREE.Vector3());
+        candidates.push({
+          min: center.clone().sub(half),
+          max: center.clone().add(half),
+          center,
+          color: color.clone(),
+        });
+      };
+
+      scene.updateMatrixWorld(true);
+      scene.traverse((object) => {
+        if (!(object instanceof THREE.Mesh) || object instanceof THREE.SkinnedMesh || !object.visible) return;
+        if (object.userData.raytraceExclude === true || object.userData.collisionExclude === true) return;
+        for (let parent: THREE.Object3D | null = object; parent; parent = parent.parent) {
+          if (RAY_PROXY_EXCLUSIONS.test(parent.name)) return;
+        }
+        const materials = Array.isArray(object.material) ? object.material : [object.material];
+        if (materials.some((material) => material.transparent || material.opacity < 0.65)) return;
+        const materialColor = materials.find((material) => 'color' in material) as THREE.Material & { color?: THREE.Color } | undefined;
+        const color = materialColor?.color?.clone() ?? new THREE.Color(0.42, 0.38, 0.3);
+        if (object instanceof THREE.InstancedMesh) {
+          if (object.userData.collisionInstances !== true) return;
+          for (let i = 0; i < object.count; i++) {
+            object.getMatrixAt(i, instanceMatrix);
+            combinedMatrix.multiplyMatrices(object.matrixWorld, instanceMatrix);
+            addProxy(object.geometry, combinedMatrix, color);
+          }
+          return;
+        }
+        addProxy(object.geometry, object.matrixWorld, color);
+      });
+      this.sceneProxyCandidates = candidates;
+      this.lastProxyChildCount = scene.children.length;
+      this.proxyScanFrame = this.frameIndex;
+    }
+
+    if (this.frameIndex % 8 !== 0 && this.selectedProxySignature) return;
+    camera.getWorldPosition(this.proxyCameraPosition);
+    this.sceneProxyCandidates.sort(
+      (a, b) => a.center.distanceToSquared(this.proxyCameraPosition) - b.center.distanceToSquared(this.proxyCameraPosition)
+    );
+    const selected = this.sceneProxyCandidates.slice(0, MAX_RAY_PROXIES);
+    const signature = selected.map((proxy) => `${proxy.center.x.toFixed(1)},${proxy.center.y.toFixed(1)},${proxy.center.z.toFixed(1)}`).join('|');
+    if (signature !== this.selectedProxySignature) {
+      this.selectedProxySignature = signature;
+      this.sampleCount = 1;
+    }
+    for (let i = 0; i < MAX_RAY_PROXIES; i++) {
+      const proxy = selected[i];
+      if (proxy) {
+        this.proxyMinArray[i].copy(proxy.min);
+        this.proxyMaxArray[i].copy(proxy.max);
+        this.proxyColorArray[i].set(proxy.color.r, proxy.color.g, proxy.color.b);
+      } else {
+        this.proxyMinArray[i].set(0, 0, 0);
+        this.proxyMaxArray[i].set(0, 0, 0);
+        this.proxyColorArray[i].set(0, 0, 0);
+      }
+    }
+    this.pathMat.uniforms.uProxyCount.value = selected.length;
   }
 
   private executeComputePasses(renderer: THREE.WebGLRenderer, inputBuffer: THREE.WebGLRenderTarget): void {
@@ -1449,8 +1553,9 @@ void main() {
     this.volMat.uniforms.uIsStudio.value = ctx.isStudio ? 1.0 : 0.0;
     this.runFullscreenPass(this.volMat, this.volTarget);
 
-    // 6. Optional Progressive Monte Carlo Path Tracer
+    // 6. Progressive Monte Carlo path tracing against nearby, geometry-derived scene proxies.
     if (this.activeRunPathPass) {
+      this.syncPathSceneProxies(ctx.scene, ctx.camera);
       this.syncSharedUniforms(this.pathMat, ctx, depthTex);
       this.pathMat.uniforms.tBaseColor.value = baseTex;
       this.pathMat.uniforms.tPrevAccum.value = this.pathTargets[prevPathIdx].texture;
@@ -1574,16 +1679,40 @@ void main() {
     }
     const presetKey = `${atmosphere?.getCurrentPreset().name ?? 'studio'}:${mode}:${ctx.isStudio}`;
     const subjectDelta = this.lastSubjectPos.distanceToSquared(ctx.subjectPosition);
-    const isMoving = camDelta > 1e-4 || presetKey !== this.lastPresetKey || subjectDelta > 1e-4 || Boolean(ctx.isAnimatedMotion);
+    const isMoving =
+      camDelta > 1e-4 ||
+      presetKey !== this.lastPresetKey ||
+      inspectPass !== this.lastInspectPass ||
+      subjectDelta > 1e-4 ||
+      Boolean(ctx.isAnimatedMotion);
 
     this.lastCamMatrix.copy(camera.matrixWorld);
     this.lastPresetKey = presetKey;
+    this.lastInspectPass = inspectPass;
     this.lastSubjectPos.copy(ctx.subjectPosition);
 
-    if (mode !== 'pathtraced' || isMoving) {
+    const wantsPathTrace = (mode === 'pathtraced' && inspectPass === 'final') || inspectPass === 'path';
+    if (!wantsPathTrace || isMoving) {
       this.sampleCount = 1;
     } else if (this.sampleCount < spec.maxPathSamples) {
       this.sampleCount++;
+    }
+
+    // Once a stationary path-traced frame has converged, leave the resolved image on the
+    // canvas instead of rerunning GI, AO, volumetrics, and the path pass every RAF tick.
+    if (wantsPathTrace && !isMoving && this.sampleCount >= spec.maxPathSamples) {
+      this.lastDiagnostics = {
+        ...this.shaderReport,
+        activeMode: mode,
+        effectiveTier: this.activeEffectiveTier,
+        renderScale: this.currentScale,
+        pathSamples: this.sampleCount,
+        maxPathSamples: spec.maxPathSamples,
+        isAccumulating: false,
+        isSoftwareGl: this.isSoftwareGl,
+        frameMs: Math.max(0.1, performance.now() - t0),
+      };
+      return;
     }
 
     // Configure N8AOPostPass & EffectPass state for this frame
@@ -1596,16 +1725,19 @@ void main() {
       this.n8aoPass.enabled = useN8ao;
       if (useN8ao) {
         this.n8aoPass.configuration.halfRes = effectiveTier !== 'ultra';
+        this.n8aoPass.configuration.aoRadius = effectiveTier === 'ultra' ? 1.15 : 0.85;
+        this.n8aoPass.configuration.intensity = effectiveTier === 'ultra' ? 1.35 : 1.1;
         this.n8aoPass.setQualityMode(effectiveTier === 'ultra' ? 'High' : 'Medium');
       }
     }
 
     this.bloomEffect.blendMode.opacity.value = inspectPass === 'final' ? 1.0 : 0.0;
+    this.vignetteEffect.blendMode.opacity.value = inspectPass === 'final' ? 1.0 : 0.0;
     this.toneMappingEffect.blendMode.opacity.value = inspectPass === 'normals' ? 0.0 : 1.0;
 
     this.activeCtx = ctx;
     this.activeIsMoving = isMoving;
-    this.activeRunPathPass = mode === 'pathtraced' || inspectPass === 'path';
+    this.activeRunPathPass = wantsPathTrace;
     this.activeN8aoEnabled = useN8ao;
 
     // Keep base scene render in linear HDR so BloomEffect + ToneMappingEffect handle HDR cleanly

@@ -5,6 +5,9 @@ import { createForest, createTreeGroup, TreeInstance } from './Forest';
 import { createDetailGroundMaterial } from './DetailNormal';
 import { createWaterSurfaceMaterial } from './WaterShader';
 import { createTextureMarkers, MarkerHandle, SurfaceSlot } from './TexturePlaceholders';
+import { simplifyWorldObjects } from './PrimitiveWorld';
+import type { PrimitiveWorldReport } from './PrimitiveWorld';
+import { GAMEPLAY_WORLD_HALF_EXTENT } from './WorldBounds';
 import {
   createBarrel,
   createBoulder,
@@ -58,14 +61,184 @@ export interface CampOptions {
   worldRadius?: number;
   /** Show the texture place-marker overlay. */
   showTextureMarkers?: boolean;
+  /** Draw Three.js BoxHelpers around simplified meshes for collision-bound inspection. */
+  showBounds?: boolean;
+}
+
+export interface CampCollisionBounds {
+  center: THREE.Vector3;
+  halfExtents: THREE.Vector3;
+  /** World-space orientation of the geometry-derived box. */
+  rotation: THREE.Quaternion;
+  /** Scene-graph path plus instance index when this came from an InstancedMesh. */
+  source: string;
+  kind: string;
 }
 
 export interface CampResult {
   root: THREE.Group;
   markerHandle: MarkerHandle;
+  /** Geometry-derived oriented collision boxes for solid props (terrain/foliage/decals excluded). */
+  collisionBounds: CampCollisionBounds[];
+  primitiveReport: PrimitiveWorldReport;
   stats: { meshes: number; triangles: number; materials: number };
   /** Named anchor points, useful for spawning players or bookmarks. */
   anchors: Record<string, THREE.Vector3>;
+  /** Updates lightweight camera-local wind-blown leaf particles. */
+  update(elapsed: number, cameraPosition: THREE.Vector3): void;
+}
+
+const COLLISION_EXCLUDE_NAME = /ground|terrain|road|water|pond|lily|reed|vegetation|foliage|needle|leaf|grass|weed|litter|decal|shadow|marker|wire|rope|particle|spark|puddle|sawdust|debris|chip|backdrop|undergrowth/i;
+
+/**
+ * Derive one oriented box per solid authored mesh (and explicitly tagged physical
+ * instance). Keeping parts independent avoids one broad box around a whole building;
+ * world transforms, including rotation and per-instance transforms, are baked into each box.
+ * Only explicitly non-solid scenery such as terrain, decals and foliage is omitted.
+ */
+export function buildCampCollisionBounds(root: THREE.Group): CampCollisionBounds[] {
+  root.updateWorldMatrix(true, true);
+  const bounds: CampCollisionBounds[] = [];
+  const localCenter = new THREE.Vector3();
+  const localSize = new THREE.Vector3();
+  const worldCenter = new THREE.Vector3();
+  const worldScale = new THREE.Vector3();
+  const worldRotation = new THREE.Quaternion();
+  const instanceMatrix = new THREE.Matrix4();
+  const combinedMatrix = new THREE.Matrix4();
+  const addBounds = (geometry: THREE.BufferGeometry, matrix: THREE.Matrix4, source: string, kind: string) => {
+    if (!geometry.boundingBox) geometry.computeBoundingBox();
+    const localBounds = geometry.boundingBox;
+    if (!localBounds || localBounds.isEmpty()) return;
+    localBounds.getCenter(localCenter);
+    localBounds.getSize(localSize);
+    if (![localCenter.x, localCenter.y, localCenter.z, localSize.x, localSize.y, localSize.z].every(Number.isFinite)) return;
+    if (localSize.x < 0.025 && localSize.y < 0.025 && localSize.z < 0.025) return;
+
+    // Decompose the complete world transform so rotated walls, bridge boards, props, and
+    // instances get oriented boxes instead of oversized world-axis-aligned blockers.
+    matrix.decompose(worldCenter, worldRotation, worldScale);
+    worldCenter.add(localCenter.clone().multiply(worldScale).applyQuaternion(worldRotation));
+    const halfExtents = new THREE.Vector3(
+      localSize.x * Math.abs(worldScale.x) * 0.5,
+      localSize.y * Math.abs(worldScale.y) * 0.5,
+      localSize.z * Math.abs(worldScale.z) * 0.5
+    ).max(new THREE.Vector3(0.035, 0.04, 0.035));
+    // The authored forest and scenery extend well past the playable square. Keeping those
+    // remote props in Rapier creates irrelevant, map-spanning collision clutter; the world
+    // edge itself remains controlled by the shared player clamp at +/- this extent.
+    if (
+      Math.abs(worldCenter.x) > GAMEPLAY_WORLD_HALF_EXTENT ||
+      Math.abs(worldCenter.z) > GAMEPLAY_WORLD_HALF_EXTENT
+    ) return;
+    bounds.push({ center: worldCenter.clone(), halfExtents, rotation: worldRotation.clone(), source, kind });
+  };
+
+  root.traverse((object) => {
+    if (!(object instanceof THREE.Mesh) || object.userData.collisionExclude === true) return;
+    if (/^(PlaneGeometry|CircleGeometry|RingGeometry)$/.test(object.geometry.type)) return;
+    for (let parent: THREE.Object3D | null = object; parent && parent !== root; parent = parent.parent) {
+      if (COLLISION_EXCLUDE_NAME.test(parent.name)) return;
+    }
+    const materialList = Array.isArray(object.material) ? object.material : [object.material];
+    if (materialList.some((material) => material.userData.isWaterSurface === true)) return;
+    if (materialList.some((material) => 'opacity' in material && material.opacity < 0.65)) return;
+    const geometry = object.geometry;
+    const path: string[] = [];
+    for (let node: THREE.Object3D | null = object; node; node = node.parent) {
+      if (node.name) path.push(node.name);
+      if (node === root) break;
+    }
+    const sourcePath = path.reverse().join('/') || geometry.type;
+    const kind = String(object.userData.kind ?? 'other');
+    if (object instanceof THREE.InstancedMesh) {
+      if (object.userData.collisionInstances !== true || !geometry) return;
+      for (let i = 0; i < object.count; i++) {
+        object.getMatrixAt(i, instanceMatrix);
+        combinedMatrix.multiplyMatrices(object.matrixWorld, instanceMatrix);
+        addBounds(geometry, combinedMatrix, `${sourcePath}#${i}`, kind);
+      }
+      return;
+    }
+    if (geometry) addBounds(geometry, object.matrixWorld, sourcePath, kind);
+  });
+  return bounds;
+}
+
+interface DriftingLeaf {
+  x: number;
+  z: number;
+  phase: number;
+  speed: number;
+  scale: number;
+  spin: number;
+}
+
+function createLeafDrift(count: number, rng: () => number) {
+  const shape = new THREE.Shape();
+  shape.moveTo(0, -0.5);
+  shape.bezierCurveTo(0.34, -0.24, 0.31, 0.28, 0, 0.5);
+  shape.bezierCurveTo(-0.31, 0.28, -0.34, -0.24, 0, -0.5);
+  const geometry = new THREE.ShapeGeometry(shape, 8);
+  geometry.translate(0, 0, -0.006);
+  const material = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    vertexColors: true,
+    side: THREE.DoubleSide,
+    roughness: 0.86,
+    metalness: 0,
+    emissive: 0x160c03,
+    emissiveIntensity: 0.12,
+  });
+  const mesh = new THREE.InstancedMesh(geometry, material, count);
+  mesh.name = 'wind-borne-leaves';
+  mesh.castShadow = false;
+  mesh.receiveShadow = false;
+  mesh.frustumCulled = false;
+
+  const leaves: DriftingLeaf[] = [];
+  const palette = [0x9c6637, 0xb27a3d, 0x87734a, 0x63734a, 0x9d4e32];
+  const color = new THREE.Color();
+  for (let i = 0; i < count; i++) {
+    leaves.push({
+      x: (rng() - 0.5) * 30,
+      z: (rng() - 0.5) * 30,
+      phase: rng() * 7,
+      speed: 0.45 + rng() * 0.6,
+      scale: 0.09 + rng() * 0.13,
+      spin: rng() * Math.PI * 2,
+    });
+    color.setHex(palette[(rng() * palette.length) | 0]);
+    mesh.setColorAt(i, color);
+  }
+
+  const position = new THREE.Vector3();
+  const rotation = new THREE.Euler();
+  const quaternion = new THREE.Quaternion();
+  const scale = new THREE.Vector3();
+  const matrix = new THREE.Matrix4();
+  const update = (elapsed: number, cameraPosition: THREE.Vector3) => {
+    for (let i = 0; i < leaves.length; i++) {
+      const leaf = leaves[i];
+      const fall = ((leaf.phase - elapsed * leaf.speed) % 7 + 7) % 7;
+      position.set(
+        cameraPosition.x + leaf.x + Math.sin(elapsed * 0.7 + leaf.phase) * 0.9,
+        cameraPosition.y - 1 + fall,
+        cameraPosition.z + leaf.z + Math.cos(elapsed * 0.53 + leaf.phase) * 0.65
+      );
+      rotation.set(
+        Math.sin(elapsed * 1.8 + leaf.phase) * 0.42,
+        leaf.spin + elapsed * 0.32,
+        Math.cos(elapsed * 1.25 + leaf.phase) * 0.65
+      );
+      quaternion.setFromEuler(rotation);
+      scale.set(leaf.scale, leaf.scale * (1.5 + Math.sin(elapsed + leaf.phase) * 0.2), leaf.scale);
+      matrix.compose(position, quaternion, scale);
+      mesh.setMatrixAt(i, matrix);
+    }
+    mesh.instanceMatrix.needsUpdate = true;
+  };
+  return { mesh, update };
 }
 
 const MARKER_BOXES: Array<{ slot: SurfaceSlot; box: THREE.Box3; note: string }> = [];
@@ -201,6 +374,8 @@ export function buildLumberCamp(opts: CampOptions = {}): CampResult {
     patch.rotation.x = -Math.PI / 2;
     patch.position.set(cx, 0.004, cz);
     patch.receiveShadow = true;
+    patch.name = 'decorative-grass-floor-patch';
+    patch.userData.collisionExclude = true;
     root.add(patch);
   }
 
@@ -704,6 +879,13 @@ export function buildLumberCamp(opts: CampOptions = {}): CampResult {
   }
   root.add(vegGroup);
 
+  // A small camera-local layer of drifting broadleaf litter gives the forest a little
+  // motion without simulating thousands of CPU-side foliage vertices. It stays out of
+  // the shadow map and is instanced into one draw call.
+  const leafDrift = createLeafDrift(140, seeded(0x1ea5));
+  root.add(leafDrift.mesh);
+  leafDrift.update(0, new THREE.Vector3(0, 2, 10));
+
   // Ground clutter inside the clearing: wood chips around the yard, scattered stones and
   // sparse weeds between the buildings. All instanced — a few draw calls for thousands of
   // pieces. This is the micro-detail that keeps the open ground from reading as bare mud.
@@ -745,6 +927,8 @@ export function buildLumberCamp(opts: CampOptions = {}): CampResult {
     const stoneGeo = new THREE.DodecahedronGeometry(0.12, 0);
     const stoneMat = new THREE.MeshStandardMaterial({ color: 0x76736a, roughness: 1, flatShading: true });
     const stones = new THREE.InstancedMesh(stoneGeo, stoneMat, 700);
+    stones.name = 'scattered-physical-stones';
+    stones.userData.collisionInstances = true;
     placed = 0;
     guard = 7000;
     while (placed < 700 && guard-- > 0) {
@@ -884,6 +1068,13 @@ export function buildLumberCamp(opts: CampOptions = {}): CampResult {
   for (const m of MARKER_BOXES) markerHandle.add(m.slot, m.box, m.note);
   root.add(markerHandle.group);
 
+  /* ---------------- Primitive blockout + bounds ---------------- */
+
+  // Convert every camp mesh to a tagged low-poly primitive before deriving colliders.
+  // The OBB generator therefore operates on the exact basic geometry now being rendered.
+  const primitiveReport = simplifyWorldObjects(root, { showBounds: opts.showBounds, buildBvh: true });
+  const collisionBounds = buildCampCollisionBounds(root);
+
   /* ---------------- Stats ---------------- */
 
   let meshes = 0;
@@ -905,7 +1096,10 @@ export function buildLumberCamp(opts: CampOptions = {}): CampResult {
   return {
     root,
     markerHandle,
+    collisionBounds,
+    primitiveReport,
     stats: { meshes, triangles: Math.round(triangles), materials: matSet.size },
+    update: leafDrift.update,
     anchors: {
       spawn: new THREE.Vector3(0, 0, 16),
       tower: new THREE.Vector3(0, 0, 0),

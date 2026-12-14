@@ -15,18 +15,14 @@ import {
   LightingDiagnostics,
 } from '../types';
 import { soundManager } from '../utils/audio';
-import {
-  cloneModelObject,
-  disposeAssetDecoders,
-  initAssetDecoders,
-  loadChunkedRawObject,
-  loadModelFromUrl,
-} from '../utils/modelLoader';
-import { buildLumberCamp } from '../world/LumberCamp';
+import { cloneModelObject } from '../utils/modelClone';
+import type { CampCollisionBounds, CampResult } from '../world/LumberCamp';
 import { createAtmosphere, ATMOSPHERE_PRESETS } from '../world/Atmosphere';
 import { loadAuthoredTextures } from '../world/TextureLoader';
 import { RaytracedLightingPipeline } from '../world/RaytracedLightingPipeline';
-import { PhysicsWorld } from '../world/PhysicsWorld';
+import { simplifyWorldObjects } from '../world/PrimitiveWorld';
+import { GAMEPLAY_WORLD_HALF_EXTENT } from '../world/WorldBounds';
+import type { PhysicsWorld } from '../world/PhysicsWorld';
 import { useEngineStore } from '../store/useEngineStore';
 
 interface ThreeCanvasProps {
@@ -491,10 +487,13 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
   gameResetNonce,
   initialLoadingProgress,
 }) => {
+  const showWorldBounds =
+    typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('bounds') === '1';
   const containerRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [rendererError, setRendererError] = useState<string | null>(null);
 
   // Scene & light refs
   const sceneRef = useRef<THREE.Scene | null>(null);
@@ -613,7 +612,8 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
   const arenaGroupRef = useRef<THREE.Group | null>(null);
   const ledgeBatchedRef = useRef<THREE.BatchedMesh | null>(null);
   const physicsWorldRef = useRef<PhysicsWorld | null>(null);
-  const campRef = useRef<ReturnType<typeof buildLumberCamp> | null>(null);
+  const campRef = useRef<CampResult | null>(null);
+  const campCollisionBoundsRef = useRef<CampCollisionBounds[]>([]);
   const atmosphereRef = useRef<ReturnType<typeof createAtmosphere> | null>(null);
   const solidCollidersRef = useRef<THREE.Object3D[]>([]);
   const gemsRef = useRef<THREE.Mesh[]>([]);
@@ -627,15 +627,25 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
     const container = containerRef.current;
     if (!container) return;
 
+    // Detect the GPU on the actual renderer canvas instead of creating and forcibly
+    // losing a throwaway WebGL context. Reusing this context avoids context churn (and
+    // intermittent CONTEXT_LOST errors in constrained preview browsers).
+    const rendererCanvas = document.createElement('canvas');
+    const rendererContext = rendererCanvas.getContext('webgl2', {
+      alpha: false,
+      antialias: true,
+      depth: true,
+      stencil: false,
+      premultipliedAlpha: true,
+      preserveDrawingBuffer: false,
+      powerPreference: 'high-performance',
+    });
     const isSoftwareGl = (() => {
       try {
-        const probeCanvas = document.createElement('canvas');
-        const gl = probeCanvas.getContext('webgl2');
-        if (!gl) return true;
-        const ext = gl.getExtension('WEBGL_debug_renderer_info');
-        const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
-        const gpu = String(gl.getParameter(param));
-        gl.getExtension('WEBGL_lose_context')?.loseContext();
+        if (!rendererContext) return true;
+        const ext = rendererContext.getExtension('WEBGL_debug_renderer_info');
+        const param = ext ? ext.UNMASKED_RENDERER_WEBGL : rendererContext.RENDERER;
+        const gpu = String(rendererContext.getParameter(param));
         return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
       } catch {
         return false;
@@ -666,20 +676,35 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
     fpsWeaponRef.current = fpsWeapon;
     fpsMuzzleFlashRef.current = muzzleFlash;
 
-    const renderer = new THREE.WebGLRenderer({
-      antialias: !isSoftwareGl,
-      powerPreference: 'high-performance',
-    });
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({
+        canvas: rendererCanvas,
+        context: rendererContext ?? undefined,
+        antialias: true,
+        powerPreference: 'high-performance',
+      });
+      setRendererError(null);
+    } catch (error) {
+      console.error('WebGL renderer initialization failed:', error);
+      setRendererError('WebGL could not be initialized in this browser or preview. Try enabling hardware acceleration or using a browser with WebGL support.');
+      return;
+    }
     renderer.setSize(container.clientWidth, container.clientHeight);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.1;
-    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 1.5));
     renderer.shadowMap.enabled = !isSoftwareGl;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     container.appendChild(renderer.domElement);
     rendererRef.current = renderer;
-    initAssetDecoders(renderer);
+    let assetLoaderModule: typeof import('../utils/modelLoader') | null = null;
+    void import('../utils/modelLoader').then((module) => {
+      assetLoaderModule = module;
+      if (!disposed && rendererRef.current === renderer) module.initAssetDecoders(renderer);
+      else module.disposeAssetDecoders();
+    });
 
     try {
       const pmremGenerator = new THREE.PMREMGenerator(renderer);
@@ -696,18 +721,27 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
     });
     atmosphereRef.current = atmosphere;
 
-    const pipeline = new RaytracedLightingPipeline(
-      renderer,
-      scene,
-      camera,
-      container.clientWidth,
-      Math.max(container.clientHeight, 1),
-      isSoftwareGl
-    );
-    pipelineRef.current = pipeline;
-    const initDiag = pipeline.getDiagnostics();
-    onUpdateDiagnosticsRef.current?.(initDiag);
-    useEngineStore.getState().setLightingDiagnostics(initDiag);
+    try {
+      const pipeline = new RaytracedLightingPipeline(
+        renderer,
+        scene,
+        camera,
+        container.clientWidth,
+        Math.max(container.clientHeight, 1),
+        isSoftwareGl
+      );
+      pipelineRef.current = pipeline;
+      const initDiag = pipeline.getDiagnostics();
+      onUpdateDiagnosticsRef.current?.(initDiag);
+      useEngineStore.getState().setLightingDiagnostics(initDiag);
+    } catch (error) {
+      // Post-processing is an enhancement, not a boot requirement. Keep rendering the
+      // game with Three's built-in ACES tone mapping if an extension/shader is unsupported.
+      console.error('Post-processing initialization failed; using direct renderer:', error);
+      pipelineRef.current = null;
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      useEngineStore.getState().setLightingDiagnostics(null);
+    }
 
     ambientLightRef.current = atmosphere.ambient;
     keyLightRef.current = atmosphere.key;
@@ -728,16 +762,29 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
     gridHelper.position.y = 0.005;
     scene.add(gridHelper);
 
-    // ---- Lumber camp world -------------------------------------------------
-    const camp = buildLumberCamp({
-      playRadius: 22,
-      worldRadius: 90,
-      showTextureMarkers: false,
-    });
-    scene.add(camp.root);
-    campRef.current = camp;
-
-    void loadAuthoredTextures();
+    // Defer the procedural world builder so the renderer and UI can start before the
+    // large prop/vegetation module is parsed. The world still builds locally in-browser.
+    void import('../world/LumberCamp')
+      .then(({ buildLumberCamp }) => {
+        if (disposed) return;
+        const camp = buildLumberCamp({
+          playRadius: 22,
+          worldRadius: 90,
+          showTextureMarkers: false,
+          showBounds: showWorldBounds,
+        });
+        scene.add(camp.root);
+        campRef.current = camp;
+        campCollisionBoundsRef.current = camp.collisionBounds;
+        physicsWorldRef.current?.setStaticWorldColliders(cratesRef.current, camp.collisionBounds);
+        if (physicsWorldRef.current) {
+          useEngineStore.getState().updateTelemetry({
+            bvhColliderCount: physicsWorldRef.current.getColliderCount(),
+          });
+        }
+        void loadAuthoredTextures();
+      })
+      .catch((err) => console.error('Failed to build lumber camp:', err));
 
     const arenaGroup = new THREE.Group();
     scene.add(arenaGroup);
@@ -750,15 +797,16 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
     camRaycaster.firstHitOnly = true;
 
     let physicsDisposed = false;
-    void PhysicsWorld.create()
+    void import('../world/PhysicsWorld')
+      .then(({ PhysicsWorld }) => PhysicsWorld.create())
       .then((pw) => {
         if (physicsDisposed) {
           pw.dispose();
           return;
         }
         physicsWorldRef.current = pw;
-        if (cratesRef.current.length > 0) {
-          pw.setArenaColliders(cratesRef.current);
+        if (cratesRef.current.length > 0 || campCollisionBoundsRef.current.length > 0) {
+          pw.setStaticWorldColliders(cratesRef.current, campCollisionBoundsRef.current);
         }
         pw.syncPlayerPosition(playerPosRef.current);
         useEngineStore.getState().updateTelemetry({
@@ -1124,13 +1172,21 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
     const resizeObserver = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(handleResize) : null;
     resizeObserver?.observe(container);
 
+    let contextLost = false;
     const handleContextLost = (ev: Event) => {
       ev.preventDefault();
-      setErrorMessage('WebGL graphics context interrupted; awaiting restoration.');
+      contextLost = true;
+      setErrorMessage('Graphics context lost. Pausing rendering while the browser restores it…');
     };
     const handleContextRestored = () => {
-      setErrorMessage(null);
+      contextLost = false;
+      // Come back at a conservative resolution after a GPU reset to avoid immediately
+      // exhausting the same preview/device memory budget again.
+      renderer.setPixelRatio(Math.min(renderer.getPixelRatio(), 1.0));
+      renderer.setSize(container.clientWidth, container.clientHeight);
+      pipelineRef.current?.resize(container.clientWidth, container.clientHeight);
       pipelineRef.current?.resetAccumulation();
+      setErrorMessage(null);
     };
     renderer.domElement.addEventListener('webglcontextlost', handleContextLost);
     renderer.domElement.addEventListener('webglcontextrestored', handleContextRestored);
@@ -1391,8 +1447,8 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
           }
         } else {
           if (isMoving) {
-            const nextX = THREE.MathUtils.clamp(pos.x + dx, -34, 34);
-            const nextZ = THREE.MathUtils.clamp(pos.z + dz, -34, 34);
+            const nextX = THREE.MathUtils.clamp(pos.x + dx, -GAMEPLAY_WORLD_HALF_EXTENT, GAMEPLAY_WORLD_HALF_EXTENT);
+            const nextZ = THREE.MathUtils.clamp(pos.z + dz, -GAMEPLAY_WORLD_HALF_EXTENT, GAMEPLAY_WORLD_HALF_EXTENT);
 
             let blockedX = false;
             let blockedZ = false;
@@ -1969,6 +2025,12 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
 
     const tick = () => {
       if (disposed) return;
+      if (contextLost) {
+        frameId = isSoftwareGl
+          ? window.setTimeout(tick, 100)
+          : requestAnimationFrame(tick);
+        return;
+      }
       const delta = Math.min(clockRef.current.getDelta(), 0.05);
       const elapsed = clockRef.current.getElapsedTime();
 
@@ -2004,6 +2066,9 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
       }
 
       atmosphereRef.current?.update(elapsed, camera.position);
+      if (modeRef.current === 'game') {
+        campRef.current?.update(elapsed, camera.position);
+      }
 
       const activeMuzzle =
         muzzleTimerRef.current > 0
@@ -2023,21 +2088,36 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
           : isMovingRef.current || isJumpingRef.current || mantleRef.current.active || muzzleTimerRef.current > 0;
 
       if (pipelineRef.current) {
-        pipelineRef.current.render({
-          scene,
-          camera,
-          atmosphere: atmosphereRef.current,
-          mode: lightingModeRef.current,
-          quality: qualityTierRef.current,
-          inspectPass: inspectPassRef.current,
-          isStudio: modeRef.current === 'studio',
-          elapsed,
-          subjectPosition: subjectPos,
-          muzzleFlashPos: activeMuzzle ? _muzzleFlashWorldPos : null,
-          muzzleFlashIntensity: activeMuzzle ? 3.5 : 0,
-          isAnimatedMotion,
-        });
+        try {
+          pipelineRef.current.render({
+            scene,
+            camera,
+            atmosphere: atmosphereRef.current,
+            mode: lightingModeRef.current,
+            quality: qualityTierRef.current,
+            inspectPass: inspectPassRef.current,
+            isStudio: modeRef.current === 'studio',
+            elapsed,
+            subjectPosition: subjectPos,
+            muzzleFlashPos: activeMuzzle ? _muzzleFlashWorldPos : null,
+            muzzleFlashIntensity: activeMuzzle ? 3.5 : 0,
+            isAnimatedMotion,
+          });
+        } catch (error) {
+          console.error('Post-processing render failed; switching to direct renderer:', error);
+          try {
+            pipelineRef.current.dispose();
+          } catch (disposeError) {
+            console.warn('Failed to dispose post-processing resources:', disposeError);
+          }
+          pipelineRef.current = null;
+          renderer.toneMapping = THREE.ACESFilmicToneMapping;
+          renderer.setRenderTarget(null);
+          renderer.autoClear = true;
+          renderer.render(scene, camera);
+        }
 
+        if (pipelineRef.current) {
         fpsFrameCounter++;
         const nowMs = performance.now();
         if (nowMs - lastDiagPushMs > 250) {
@@ -2052,6 +2132,7 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
           const store = useEngineStore.getState();
           store.setLightingDiagnostics(diag);
           store.updateTelemetry({ fps: measuredFps });
+        }
         }
       } else {
         renderer.render(scene, camera);
@@ -2088,7 +2169,7 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
       ledgeBatchedRef.current = null;
       physicsWorldRef.current?.dispose();
       physicsWorldRef.current = null;
-      disposeAssetDecoders();
+      assetLoaderModule?.disposeAssetDecoders();
       pipelineRef.current?.dispose();
       pipelineRef.current = null;
       atmosphereRef.current?.dispose();
@@ -2154,7 +2235,24 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
     }
 
     while (arenaGroup.children.length > 0) {
-      arenaGroup.remove(arenaGroup.children[0]);
+      const child = arenaGroup.children[0];
+      child.traverse((object) => {
+        const meshLike = object as THREE.Object3D & {
+          geometry?: THREE.BufferGeometry & { disposeBoundsTree?: () => void };
+          material?: THREE.Material | THREE.Material[];
+        };
+        const isBoxHelper = object.name === 'box-helper-lines' || object.name.startsWith('bounds:');
+        const isOwnedPrimitive = Boolean(meshLike.userData.sourceGeometryType) || isBoxHelper;
+        if (isOwnedPrimitive && meshLike.geometry) {
+          meshLike.geometry.disposeBoundsTree?.();
+          meshLike.geometry.dispose();
+        }
+        if (isBoxHelper && meshLike.material) {
+          const materials = Array.isArray(meshLike.material) ? meshLike.material : [meshLike.material];
+          materials.forEach((material) => material.dispose());
+        }
+      });
+      arenaGroup.remove(child);
     }
     solidCollidersRef.current = [];
     gemsRef.current = [];
@@ -2219,7 +2317,6 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
 
       for (const spec of crateSpecs) {
         const crateGeo = new THREE.BoxGeometry(spec.w, spec.h, spec.d);
-        crateGeo.computeBoundsTree();
         const crate = new THREE.Mesh(crateGeo, crateMat);
         crate.position.set(spec.x, spec.h / 2, spec.z);
         crate.castShadow = true;
@@ -2255,11 +2352,13 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
         ledgeBatchedRef.current = ledgeBatch;
       }
 
-      physicsWorldRef.current?.setArenaColliders(cratesRef.current);
+      physicsWorldRef.current?.setStaticWorldColliders(cratesRef.current, campCollisionBoundsRef.current);
       physicsWorldRef.current?.syncPlayerPosition(playerPosRef.current);
       useEngineStore.getState().updateTelemetry({
         bvhReady: true,
-        bvhColliderCount: cratesRef.current.length + 1,
+        bvhColliderCount:
+          physicsWorldRef.current?.getColliderCount() ??
+          cratesRef.current.length + campCollisionBoundsRef.current.length + 2,
         batchedDrawCount: ledgeBatch ? 1 : 0,
       });
 
@@ -2315,6 +2414,14 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
           alive: true,
           respawnTimer: 0,
         });
+      });
+
+      // The arena's gameplay objects use the same tagged low-poly blockout as camp props.
+      // Imported character and AK models live outside this group and are deliberately untouched.
+      simplifyWorldObjects(arenaGroup, {
+        showBounds: showWorldBounds,
+        buildBvh: true,
+        disposeSourceResources: true,
       });
 
       if (camera) {
@@ -2432,12 +2539,13 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
   // 4b. Load AK47.fbx once from chunked binary parts and mount onto both FPS camera and TPS RightHand
   useEffect(() => {
     let cancelled = false;
-    loadChunkedRawObject([
-      '/models/AK47_part0.bin',
-      '/models/AK47_part1.bin',
-      '/models/AK47_part2.bin',
-      '/models/AK47_part3.bin',
-    ])
+    void import('../utils/modelLoader')
+      .then(({ loadChunkedRawObject }) => loadChunkedRawObject([
+        '/models/AK47_part0.bin',
+        '/models/AK47_part1.bin',
+        '/models/AK47_part2.bin',
+        '/models/AK47_part3.bin',
+      ]))
       .then((obj) => {
         if (cancelled) return;
         akTemplateRef.current = obj;
@@ -2528,6 +2636,7 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
     setErrorMessage(null);
 
     try {
+      const { loadModelFromUrl } = await import('../utils/modelLoader');
       const newAsset = await loadModelFromUrl(url, file.name, {
         id: `uploaded_${Date.now()}`,
         sourceLabel: 'Local Upload',
@@ -2568,6 +2677,15 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
               <div className="bg-indigo-500 h-full transition-all duration-200" style={{ width: `${activeProgress}%` }} />
             </div>
             <p className="text-xs text-slate-400 mt-2 font-mono tabular-nums">{activeProgress}% completed</p>
+          </div>
+        </div>
+      )}
+
+      {rendererError && (
+        <div className="absolute inset-0 z-[60] grid place-items-center bg-slate-950 p-6 text-center">
+          <div className="max-w-lg rounded-xl border border-amber-500/30 bg-slate-900 p-6 shadow-2xl">
+            <h2 className="mb-2 text-lg font-semibold text-white">3D renderer unavailable</h2>
+            <p className="text-sm leading-relaxed text-slate-300">{rendererError}</p>
           </div>
         </div>
       )}

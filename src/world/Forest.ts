@@ -211,6 +211,7 @@ function getArchetype(kind: TreeKind): ArchetypeGeometries {
   const rng = seeded(spec.seed);
 
   const trunkGeos: THREE.BufferGeometry[] = [buildTrunk(spec)];
+  const branchGeos: THREE.BufferGeometry[] = [];
   const foliageGeos: THREE.BufferGeometry[] = [];
 
   // Branch whorls from crown base to just below the top
@@ -230,7 +231,7 @@ function getArchetype(kind: TreeKind): ArchetypeGeometries {
       const branch = buildBranch(len, dead ? r0 * 0.45 : r0, spec);
       branch.rotateY(az);
       branch.translate(0, y, 0);
-      trunkGeos.push(branch);
+      branchGeos.push(branch);
 
       if (dead) continue;
 
@@ -249,7 +250,7 @@ function getArchetype(kind: TreeKind): ArchetypeGeometries {
   // Leader shoot at the very top
   const leader = buildBranch(0.05, 0.004, spec);
   leader.translate(0, 0.97, 0);
-  trunkGeos.push(leader);
+  branchGeos.push(leader);
 
   // Far-LOD crown: merged cone layers with a linear taper (same silhouette rules as the
   // old per-tree cones — heavy overlap, gentle taper — but one geometry, instanced).
@@ -267,7 +268,7 @@ function getArchetype(kind: TreeKind): ArchetypeGeometries {
 
   const out: ArchetypeGeometries = {
     trunk: mergeGeometries(trunkGeos)!,
-    foliage: mergeGeometries(foliageGeos)!,
+    foliage: mergeGeometries([...branchGeos, ...foliageGeos])!,
     farCrown: mergeGeometries(farGeos)!,
   };
   archetypeCache.set(kind, out);
@@ -331,15 +332,22 @@ export function createForest(trees: TreeInstance[]): THREE.Group {
     const arch = getArchetype(kind);
 
     const trunkMesh = new THREE.InstancedMesh(arch.trunk, barkMat, list.length);
-    trunkMesh.castShadow = true;
-    trunkMesh.receiveShadow = true;
+    trunkMesh.name = `physical-tree-trunks-${kind}-${lod}`;
+    trunkMesh.userData.collisionInstances = true;
+    // Far-LOD silhouettes are numerous and contribute very little visible shadow detail.
+    // Keep crisp tree shadows in the near field while avoiding thousands of unnecessary
+    // shadow-map triangles at the forest boundary.
+    trunkMesh.castShadow = lod === 'near';
+    trunkMesh.receiveShadow = lod === 'near';
     const foliageMesh = new THREE.InstancedMesh(
       lod === 'near' ? arch.foliage : arch.farCrown,
       lod === 'near' ? needleMat : farMat,
       list.length
     );
-    foliageMesh.castShadow = true;
-    foliageMesh.receiveShadow = true;
+    foliageMesh.name = `tree-canopy-${kind}-${lod}`;
+    foliageMesh.userData.kind = 'flora';
+    foliageMesh.castShadow = lod === 'near';
+    foliageMesh.receiveShadow = lod === 'near';
 
     for (let i = 0; i < list.length; i++) {
       const t = list[i];
@@ -381,9 +389,11 @@ export function createTreeGroup(kind: TreeKind, height: number, rot = 0): THREE.
   const arch = getArchetype(kind);
   const g = new THREE.Group();
   const trunk = new THREE.Mesh(arch.trunk, getMaterial('bark_pine'));
+  trunk.name = 'physical-tree-trunk';
   trunk.castShadow = true;
   trunk.receiveShadow = true;
   const foliage = new THREE.Mesh(arch.foliage, getNeedleMaterial());
+  foliage.name = 'tree-foliage';
   foliage.castShadow = true;
   foliage.receiveShadow = true;
   g.add(trunk, foliage);
