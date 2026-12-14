@@ -1,0 +1,6 @@
+{
+  "name": "PolyVerse 3D Game Studio & FBX Importer",
+  "description": "Upload .fbx, .obj, .gltf, and .glb 3D models and instantly play interactive 3D games with custom avatars, physics, and particle effects.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
