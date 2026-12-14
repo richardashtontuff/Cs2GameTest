@@ -55,7 +55,11 @@ export class BoundingBoxEditor {
     this.transformControls.setTranslationSnap(0.1);
     this.transformControls.setScaleSnap(0.1);
     this.transformControls.setSize(0.75);
-    scene.add(this.transformControls);
+    // In current three versions TransformControls is a Controls subclass; its visual
+    // gizmo is a separate Object3D exposed via getHelper().
+    const helper = this.transformControls.getHelper();
+    helper.userData.collisionExclude = true;
+    scene.add(helper);
     this.transformControls.addEventListener('dragging-changed', (event) => {
       orbitControls.enabled = !Boolean(event.value);
     });
@@ -103,9 +107,19 @@ export class BoundingBoxEditor {
     }
   }
 
+  /**
+   * Emit the "save log": console output (and clipboard copy) listing the dimensions of
+   * every bounding box currently under edit, with overrides reflected in the numbers.
+   */
+  public writeSaveLog(): string {
+    return boundingBoxOverrides.writeSaveLog(this.bounds);
+  }
+
   public dispose(): void {
     boundingBoxOverrides.unsubscribe(this.onOverrideChanged);
     this.transformControls.detach();
+    const helper = this.transformControls.getHelper();
+    if (helper.parent) helper.parent.remove(helper);
     this.transformControls.dispose();
     for (const mesh of this.proxies.values()) this.group.remove(mesh);
     this.proxies.clear();

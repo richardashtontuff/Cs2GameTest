@@ -125,6 +125,40 @@ class BoundingBoxOverrideStore {
     return [...this.overrides.entries()];
   }
 
+  /**
+   * Build a human-readable "save log" of every bounding box: one line per bound with
+   * center, full dimensions (width × height × depth), yaw, and whether the box is a
+   * hand-edited override or still geometry-derived. Also logs to the console and copies
+   * the report to the clipboard when available. Returns the report text.
+   */
+  public writeSaveLog(
+    bounds: ReadonlyArray<{ source: string; center: THREE.Vector3; halfExtents: THREE.Vector3; rotation: THREE.Quaternion }>
+  ): string {
+    const fmt = (n: number) => n.toFixed(3);
+    const lines: string[] = [
+      `[BoundingBoxes] save log — ${new Date().toISOString()} (${bounds.length} boxes, ${this.overrides.size} overridden)`,
+    ];
+    for (const bound of bounds) {
+      const override = this.overrides.get(bound.source);
+      const center = override ? override.center : [bound.center.x, bound.center.y, bound.center.z];
+      const half = override ? override.halfExtents : [bound.halfExtents.x, bound.halfExtents.y, bound.halfExtents.z];
+      const rotationY = override ? override.rotationY : parseRotationY(bound.rotation);
+      const dims = `${fmt(half[0] * 2)} × ${fmt(half[1] * 2)} × ${fmt(half[2] * 2)} m`;
+      lines.push(
+        `  - ${bound.source}: center (${fmt(center[0])}, ${fmt(center[1])}, ${fmt(center[2])})` +
+          ` | size ${dims} | yaw ${fmt(rotationY)} rad${override ? ' | OVERRIDDEN' : ''}`
+      );
+    }
+    const report = lines.join('\n');
+    console.log(report);
+    try {
+      void navigator.clipboard?.writeText(report);
+    } catch {
+      // Clipboard unavailable (permissions/insecure context) — console log still emitted.
+    }
+    return report;
+  }
+
   /** Apply stored overrides to freshly derived bounds (mutates and returns the array). */
   public apply<T extends { source: string; center: THREE.Vector3; halfExtents: THREE.Vector3; rotation: THREE.Quaternion }>(
     bounds: T[]
