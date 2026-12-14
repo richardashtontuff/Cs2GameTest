@@ -4,7 +4,6 @@ import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
 import { KTX2Loader } from 'three/examples/jsm/loaders/KTX2Loader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
-import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import {
   computeBoundsTree,
   disposeBoundsTree,
@@ -302,37 +301,6 @@ export function buildNormalizedAsset(
     meshCount: stats.meshCount,
     boneCount: stats.boneCount,
   };
-}
-
-/**
- * Safely clones any ModelAsset object, preserving SkinnedMesh skeleton bindings.
- */
-export function cloneModelObject(object: THREE.Object3D): THREE.Object3D {
-  let hasSkinned = false;
-  object.traverse((c) => {
-    if ((c as THREE.SkinnedMesh).isSkinnedMesh) {
-      hasSkinned = true;
-    }
-  });
-  const cloned = hasSkinned ? cloneSkinned(object) : object.clone();
-
-  const origMaterials: Array<THREE.Material | THREE.Material[] | undefined> = [];
-  object.traverse((c) => {
-    if ((c as THREE.Mesh).isMesh) {
-      origMaterials.push((c as THREE.Mesh).userData.originalMaterial);
-    }
-  });
-  let idx = 0;
-  cloned.traverse((c) => {
-    if ((c as THREE.Mesh).isMesh) {
-      const orig = origMaterials[idx++];
-      if (orig) {
-        (c as THREE.Mesh).userData.originalMaterial = orig;
-      }
-    }
-  });
-
-  return cloned;
 }
 
 export function loadModelFromUrl(

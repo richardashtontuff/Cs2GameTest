@@ -236,6 +236,8 @@ export function createLogStack(opts: {
   }
 
   const inst = new THREE.InstancedMesh(getUnitLogGeometry(), [getMaterial('bark_pine'), getMaterial('log_endgrain')], mats.length);
+  inst.name = 'physical-log-stack';
+  inst.userData.collisionInstances = true;
   for (let i = 0; i < mats.length; i++) inst.setMatrixAt(i, mats[i]);
   inst.instanceMatrix.needsUpdate = true;
   inst.computeBoundingSphere();
@@ -1572,6 +1574,8 @@ export function createSawdustPile(radius: number): THREE.Mesh {
   }
   geo.computeVertexNormals();
   const m = new THREE.Mesh(geo, getSawdustMaterial());
+  m.name = 'decorative-sawdust-pile';
+  m.userData.collisionExclude = true;
   m.position.y = radius * 0.14;
   m.receiveShadow = true;
   return m;
@@ -1606,6 +1610,8 @@ export function createStumpField(opts: {
     [getMaterial('bark_pine'), getMaterial('log_endgrain')],
     opts.spots.length
   );
+  inst.name = 'physical-tree-stumps';
+  inst.userData.collisionInstances = true;
   const m = new THREE.Matrix4();
   const q = new THREE.Quaternion();
   const e = new THREE.Euler();

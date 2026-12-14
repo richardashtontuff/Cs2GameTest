@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import RAPIER from '@dimforge/rapier3d-compat';
+import { GAMEPLAY_WORLD_HALF_EXTENT } from './WorldBounds';
 
 export interface ArenaColliderSpec {
   minX: number;
@@ -7,6 +8,12 @@ export interface ArenaColliderSpec {
   minZ: number;
   maxZ: number;
   height: number;
+}
+
+export interface StaticBoxColliderSpec {
+  center: { x: number; y: number; z: number };
+  halfExtents: { x: number; y: number; z: number };
+  rotation?: { x: number; y: number; z: number; w: number };
 }
 
 const PLAYER_HALF_HEIGHT = 0.55;
@@ -23,6 +30,7 @@ export class PhysicsWorld {
   private playerBody: RAPIER.RigidBody;
   private playerCollider: RAPIER.Collider;
   private arenaColliders: RAPIER.Collider[] = [];
+  private environmentColliders: RAPIER.Collider[] = [];
   private disposed = false;
 
   private constructor(
@@ -40,9 +48,15 @@ export class PhysicsWorld {
   public static async create(): Promise<PhysicsWorld> {
     await RAPIER.init();
     const world = new RAPIER.World({ x: 0, y: -23, z: 0 });
+    // Character movement is supplied as per-frame displacement; keep Rapier's query/world
+    // update cadence fixed so collider propagation does not depend on monitor refresh rate.
+    world.timestep = 1 / 60;
 
-    // Ground slab from y = -0.4 to y = 0.0
-    const groundDesc = RAPIER.ColliderDesc.cuboid(64, 0.2, 64).setTranslation(0, -0.2, 0);
+    // Continuous world-floor bound covers the entire authored 216 m camp ground plane.
+    const groundDesc = RAPIER.ColliderDesc.cuboid(110, 0.2, 110)
+      .setTranslation(0, -0.2, 0)
+      .setFriction(0.9)
+      .setRestitution(0);
     world.createCollider(groundDesc);
 
     // Player kinematic capsule resting at spawn (0, 0, 10)
@@ -52,24 +66,30 @@ export class PhysicsWorld {
       10
     );
     const playerBody = world.createRigidBody(bodyDesc);
-    const colliderDesc = RAPIER.ColliderDesc.capsule(PLAYER_HALF_HEIGHT, PLAYER_RADIUS);
+    const colliderDesc = RAPIER.ColliderDesc.capsule(PLAYER_HALF_HEIGHT, PLAYER_RADIUS)
+      .setFriction(0)
+      .setRestitution(0);
     const playerCollider = world.createCollider(colliderDesc, playerBody);
 
-    const controller = world.createCharacterController(0.02);
+    const controller = world.createCharacterController(0.025);
     controller.setUp({ x: 0, y: 1, z: 0 });
+    controller.setSlideEnabled(true);
     controller.setMaxSlopeClimbAngle((45 * Math.PI) / 180);
-    controller.setMinSlopeSlideAngle((30 * Math.PI) / 180);
-    controller.enableSnapToGround(0.18);
+    controller.setMinSlopeSlideAngle((38 * Math.PI) / 180);
+    controller.enableSnapToGround(0.2);
+    // Step over small forest-floor clutter, but keep the deliberate mantle mechanic for crates.
+    controller.enableAutostep(0.28, 0.18, false);
 
     return new PhysicsWorld(world, controller, playerBody, playerCollider);
   }
 
-  public setArenaColliders(crates: ArenaColliderSpec[]): void {
+  public setStaticWorldColliders(crates: ArenaColliderSpec[], environment: StaticBoxColliderSpec[] = []): void {
     if (this.disposed) return;
-    for (const c of this.arenaColliders) {
+    for (const c of [...this.arenaColliders, ...this.environmentColliders]) {
       this.world.removeCollider(c, false);
     }
     this.arenaColliders = [];
+    this.environmentColliders = [];
 
     for (const crate of crates) {
       const hx = Math.max((crate.maxX - crate.minX) * 0.5, 0.05);
@@ -79,9 +99,36 @@ export class PhysicsWorld {
       const cy = hy;
       const cz = (crate.minZ + crate.maxZ) * 0.5;
       const col = this.world.createCollider(
-        RAPIER.ColliderDesc.cuboid(hx, hy, hz).setTranslation(cx, cy, cz)
+        RAPIER.ColliderDesc.cuboid(hx, hy, hz)
+          .setTranslation(cx, cy, cz)
+          .setFriction(0.75)
+          .setRestitution(0)
       );
       this.arenaColliders.push(col);
+    }
+
+    for (const box of environment) {
+      const { x: hx, y: hy, z: hz } = box.halfExtents;
+      const { x: cx, y: cy, z: cz } = box.center;
+      const rotation = box.rotation ?? { x: 0, y: 0, z: 0, w: 1 };
+      const rotationLength = Math.hypot(rotation.x, rotation.y, rotation.z, rotation.w);
+      if (
+        ![hx, hy, hz, cx, cy, cz, rotation.x, rotation.y, rotation.z, rotation.w].every(Number.isFinite) ||
+        hx <= 0 || hy <= 0 || hz <= 0 || rotationLength < 1e-6
+      ) continue;
+      const col = this.world.createCollider(
+        RAPIER.ColliderDesc.cuboid(hx, hy, hz)
+          .setTranslation(cx, cy, cz)
+          .setRotation({
+            x: rotation.x / rotationLength,
+            y: rotation.y / rotationLength,
+            z: rotation.z / rotationLength,
+            w: rotation.w / rotationLength,
+          })
+          .setFriction(0.78)
+          .setRestitution(0)
+      );
+      this.environmentColliders.push(col);
     }
     this.world.step();
   }
@@ -120,9 +167,9 @@ export class PhysicsWorld {
     const movement = this.controller.computedMovement();
     const grounded = this.controller.computedGrounded();
 
-    const nextX = THREE.MathUtils.clamp(currentPos.x + movement.x, -34, 34);
+    const nextX = THREE.MathUtils.clamp(currentPos.x + movement.x, -GAMEPLAY_WORLD_HALF_EXTENT, GAMEPLAY_WORLD_HALF_EXTENT);
     const nextY = Math.max(0, currentPos.y + movement.y);
-    const nextZ = THREE.MathUtils.clamp(currentPos.z + movement.z, -34, 34);
+    const nextZ = THREE.MathUtils.clamp(currentPos.z + movement.z, -GAMEPLAY_WORLD_HALF_EXTENT, GAMEPLAY_WORLD_HALF_EXTENT);
 
     this.playerBody.setNextKinematicTranslation({
       x: nextX,
@@ -155,7 +202,8 @@ export class PhysicsWorld {
   }
 
   public getColliderCount(): number {
-    return this.arenaColliders.length + 1;
+    // Arena obstacles plus the static ground and player capsule.
+    return this.arenaColliders.length + this.environmentColliders.length + 2;
   }
 
   public dispose(): void {

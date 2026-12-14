@@ -1,131 +1,81 @@
-# PolyVerse 3D — FPS/TPS Arena & 3D Studio
+# PolyVerse 3D — Game Arena & Model Studio
 
-A browser FPS/TPS arena and 3D model inspector built with **React 19**, **TypeScript**, and **three.js r187**.
-
-Click the viewport to lock the cursor, then run, strafe, jump, mantle onto crates, and shoot patrol drones while collecting energy gems. Switch to **3D Studio** to inspect any rigged model, scrub its animation clips, tune materials, and try lighting presets.
-
----
+A browser-based Three.js game and model inspector built with React, TypeScript, and Vite. The game combines an FPS/over-the-shoulder arena with a detailed, procedurally assembled forest lumber camp; Studio mode previews imported models, animation clips, materials, and lighting.
 
 ## Quick start
 
+Requires Node.js 20.19+ and npm.
+
 ```bash
-npm ci          # install exactly what package-lock.json pins
-npm run dev     # http://localhost:3000
+npm ci
+npm run dev
 ```
 
-| Script              | What it does                                                          |
-| ------------------- | --------------------------------------------------------------------- |
-| `npm run dev`       | Vite dev server on `0.0.0.0:3000` (works behind a proxy/preview host) |
-| `npm run build`     | Production build into `dist/`                                         |
-| `npm run preview`   | Serve the built app on `0.0.0.0:3000`                                 |
-| `npm run typecheck` | `tsc --noEmit` with `strict` enabled                                  |
-| `npm test`          | Vitest suite (no browser or WebGL needed)                             |
-| `npm run verify`    | typecheck + tests + build — use this before committing                |
+Vite serves the app on `http://localhost:3000` (bound to `0.0.0.0`, including for hosted previews).
 
-**Requirements:** Node **20.19+**. Only `npm` is supported; there is no Bun/`bun.lock` setup.
+| Command | Purpose |
+| --- | --- |
+| `npm run dev` | Start the Vite development server |
+| `npm run build` | Create the production build in `dist/` |
+| `npm run preview` | Preview the production build |
+| `npm run typecheck` | Run TypeScript without emitting files |
+| `npm run lint` | Alias for the current TypeScript check |
+| `npm run test:collision` | Run geometry-bound and Rapier collision tests |
+| `npm run verify` | Run typecheck, collision tests, and production build |
+| `npm run clean` | Remove generated build output |
 
-If you clone with Git LFS, run `git lfs install` first — the binary assets in `public/models/` are tracked by LFS (see `.gitattributes`).
+The committed `package-lock.json` is the npm install lockfile. `bun.lock` is also present but is not used by the documented npm workflow. Automated checks currently cover collision-bound generation and Rapier collider ray queries; browser-level visual tests are not configured.
 
----
+## Features
 
-## Controls
+- FPS and third-person camera perspectives, pointer-lock controls, combat, reloads, climbing, targets, pickups, and game-state HUD.
+- Low-poly lumber-camp blockout: primitive trees, vegetation, rocks, stumps, logs, roads, buildings, vehicles, and gameplay props.
+- Studio mode with procedural sample models, model upload/import, animation playback, material overrides, lighting presets, and render diagnostics.
+- Weather/time-of-day atmosphere, drifting leaf effects, and custom hybrid lighting/post-processing.
 
-| Input                               | Action                                             |
-| ----------------------------------- | -------------------------------------------------- |
-| Click viewport                      | Lock cursor (both FPS and TPS) · `Esc` to release  |
-| `W` `A` `S` `D`                     | Move / strafe                                      |
-| `Space`                             | Jump, or mantle when a climbable ledge is in reach |
-| `W` / `C` at an amber-trimmed ledge | Climb (`ClimbLoop` → `ClimbMantle`)                |
-| Left click / `F`                    | Fire (full-auto while held)                        |
-| `R`                                 | Reload                                             |
-| Right click / `Shift`               | Aim down sights                                    |
-| `Ctrl`                              | Crouch                                             |
-| `V`                                 | Toggle first-person / third-person                 |
+## Rendering and performance
 
----
+`src/components/ThreeCanvas.tsx` owns the Three.js renderer, scene, game loop, model animation, input, and scene lifecycle. This project currently uses Three.js directly rather than React Three Fiber: the existing game loop and scene are tightly coupled to imperative animation, IK, input, and rendering code, so replacing the renderer wholesale would be a risky architectural rewrite.
 
-## Architecture
+The rendering stack already includes:
 
-```
+- **Rapier WASM** via `@dimforge/rapier3d-compat` for character movement and collision.
+- **pmndrs `postprocessing`** and **N8AO** for a merged HDR effects chain, ambient occlusion, bloom, SMAA, tone mapping, and subtle vignette.
+- **Custom GLSL** for screen-space GI/reflections, volumetric light, temporal denoising, and progressive path-style lighting.
+- **Instanced meshes**, `three-mesh-bvh`, and `three-custom-shader-material` for batched foliage, accelerated spatial queries, and animated PBR materials.
+- Quality tiers that reduce render scale and sample counts on constrained hardware.
+
+Hybrid lighting is the default because it gives the most consistent image and performance. “Path Traced” remains an optional lightweight progressive approximation: it combines screen-space scene data with nearby geometry-derived box proxies for bounce and shadow rays. It is **not** a full triangle-accurate path tracer and may look worse on some scenes.
+
+## Collision bounds
+
+Static lumber-camp solids receive an oriented box collider derived from each mesh's local geometry bounds and complete world transform. Tagged instanced solids (tree trunks, logs, stumps, and scattered stones) receive one box per instance. This avoids giant group-level blockers and keeps rotated parts aligned to their visuals. The continuous Rapier floor covers the rendered ground plane; ground decals, roads, water, foliage, and other non-solid visual layers are excluded. The gameplay crates retain bounds derived from the same dimensions used to build their meshes. Run `npm run test:collision` for transform/instance and Rapier ray-query checks.
+
+## Primitive blockout
+
+Camp and gameplay meshes are reduced to low-poly boxes, spheres, cylinders, cones, planes, and circles. Each mesh gets typed `userData.kind` and `userData.primitiveKind` tags, a flat category color, and a three-mesh-bvh tree for accelerated ray queries. Physics boxes are derived after simplification, so they bound the rendered primitives. The imported character and AK models are deliberately left as-is. Append `?bounds=1` to show Three.js `BoxHelper` overlays while inspecting the world.
+
+## Project layout
+
+```text
 src/
-├── game/                  # Pure, unit-tested game logic (no WebGL)
-│   ├── animationState.ts   # clip sets, clip decision, grip/IK weights, fade policy
-│   ├── arena.ts            # crate/gem/drone layout, ledge search, collision
-│   ├── gameStateTransitions.ts  # score/health/victory rules
-│   └── weaponRig.ts        # AK47 viewmodel + TPS attachment geometry
-├── components/
-│   └── ThreeCanvas.tsx     # scene graph, render loop, input, IK solving
-├── utils/
-│   ├── modelLoader.ts      # FBX/GLB loading, clip normalization, disposal
-│   ├── proceduralModels.ts # built-in robot/fighter models
-│   └── audio.ts            # Web Audio synthesizer
-└── types.ts                # shared types + initial game state
+├── App.tsx
+├── components/       # HUD, navigation, model inspector, and Three.js game canvas
+├── store/            # Zustand engine settings and diagnostics
+├── utils/            # Model loading, procedural demo models, and audio
+└── world/            # Lumber camp, forest, vegetation, physics, materials, atmosphere,
+                      # water, textures, and custom lighting pipeline
+public/
+├── models/           # Chunked character/AK-47 FBX data and animation JSON
+├── textures/         # PBR texture maps for camp surfaces
+└── decoders/         # Draco and Basis transcoder assets
 ```
 
-`ThreeCanvas` owns the scene and the animation loop; every decision that can be reasoned
-about without a renderer lives in `src/game/` and is covered by tests.
-
-### Why the animation code looks the way it does
-
-The character rig and the rifle are two independent pieces that must agree every frame.
-Three rules keep them from intersecting:
-
-1. **One clip classifier.** `GRIPPING_CLIPS`, `UNARMED_CLIPS` and `WEAPON_MOUNTED_CLIPS` in
-   `src/game/animationState.ts` are the only place a clip is classified. They are _measured_
-   against the shipped clip JSON (finger pose vs. `Rifle Idle`) by
-   `src/game/__tests__/fingerPose.test.ts`, so a re-exported animation set fails the build
-   instead of clipping through the handguard in the browser.
-2. **Clip yaw is normalized at load.** Mixamo clips start up to 59° apart in hip yaw.
-   `retargetHipsYaw()` removes that difference once, so crossfades cannot sweep the torso and
-   the hand-parented rifle through each other.
-3. **The finger curl is idempotent and opt-in.** The rest pose is captured on load and restored
-   before every curl, and the curl only runs for clips whose hands are authored open.
-
----
-
-## Assets
-
-The app fetches only these files at runtime:
-
-| Runtime asset                       | Purpose                                                                      |
-| ----------------------------------- | ---------------------------------------------------------------------------- |
-| `public/models/Running_part0-2.bin` | Rigged character mesh, materials, skeleton, `Running` clip                   |
-| `public/models/AK47_part0-3.bin`    | AK-47 prop (measured 0.8995 × 0.2946 × 0.1102; the rig scales it to ~0.98 m) |
-| `public/models/animations/*.json`   | 18 shared-skeleton clips (`AnimationClip.parse` format)                      |
-
-Chunked `.bin` files are byte ranges of a single FBX, reassembled in
-`src/utils/modelLoader.ts`. The upstream FBX sources are **not** committed — they are the
-same data as the `.bin` chunks and only inflate clone size.
-
-Node/camera/IK constants assume a character normalized to **2.4 m**; `TARGET_MODEL_HEIGHT`
-in `modelLoader.ts` is the single knob for that.
-
-### Adding an animation
-
-1. Export the clip from Mixamo on the same skeleton.
-2. Convert it to a `THREE.AnimationClip` JSON (the existing files show the shape).
-3. Drop it in `public/models/animations/` and register it in `ANIMATION_CLIPS` (`src/App.tsx`).
-4. If it carries a rifle, run `npm test` — the finger-pose classifier will tell you whether it
-   needs to be added to `GRIPPING_CLIPS`.
-
----
-
-## Testing
-
-```bash
-npm test            # 101 tests
-npm run test:watch
-```
-
-No browser required: the suite reads the real clip JSON from `public/models/animations` and
-covers the clip decision tree, grip/IK weights, one-shot restart policy, ledge search,
-collision, support height, and every game-state transition (including the victory latch).
-
----
+The character rig and weapon assets are loaded from `public/models/`; the camp world is generated in code. See [`TEXTURE_REQUIREMENTS.md`](TEXTURE_REQUIREMENTS.md) for the naming, format, and resolution conventions for adding authored surface textures.
 
 ## Known limitations
 
-- The `public/models/*.bin` chunks are raw FBX. Converting them to Draco-compressed GLB would
-  cut the first load from ~88 MB to single-digit MB; the AK-47 alone is 1.39 M vertices.
-- The arena is a fixed set of boxes; there is no physics engine and no navigation mesh.
-- Mobile/touch input is not implemented.
+- The character and AK-47 are shipped as chunked raw FBX data and make the initial download large; optimized GLB/KTX2 assets would substantially reduce load and GPU-memory costs.
+- The custom path-style mode traces simplified proxy geometry, not the complete rendered scene.
+- Physics and gameplay collision are intentionally simpler than a full rigid-body simulation/navigation system.
+- Mobile/touch controls are not implemented.
