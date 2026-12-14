@@ -55,6 +55,8 @@ Static lumber-camp solids receive an oriented box collider derived from each mes
 
 Camp and gameplay meshes are reduced to low-poly boxes, spheres, cylinders, cones, planes, and circles. Each mesh gets typed `userData.kind` and `userData.primitiveKind` tags, a flat category color, and a three-mesh-bvh tree for accelerated ray queries. Physics boxes are derived after simplification, so they bound the rendered primitives. The imported character and AK models are deliberately left as-is. Append `?bounds=1` to show Three.js `BoxHelper` overlays while inspecting the world.
 
+In the app, open **3D Studio** from the top navigation to use the in-scene collision editor. It opens by default and displays a selectable wireframe for every solid camp collision bound; terrain, foliage, and other non-colliding decoration are intentionally omitted. Click a box, then use Translate / Rotate / Scale to edit it; changes persist in local storage and update Rapier colliders. The **Collision Editor** button toggles the overlays. Add `?editBounds=0` to start with the editor hidden.
+
 ## Project layout
 
 ```text
