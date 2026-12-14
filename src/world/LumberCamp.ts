@@ -7,8 +7,6 @@ import { createWaterSurfaceMaterial } from './WaterShader';
 import { createTextureMarkers, MarkerHandle, SurfaceSlot } from './TexturePlaceholders';
 import { simplifyWorldObjects } from './PrimitiveWorld';
 import type { PrimitiveWorldReport } from './PrimitiveWorld';
-import { GAMEPLAY_WORLD_HALF_EXTENT } from './WorldBounds';
-import { boundingBoxOverrides } from './BoundingBoxOverrides';
 import {
   createBarrel,
   createBoulder,
@@ -96,8 +94,6 @@ const COLLISION_EXCLUDE_NAME = /ground|terrain|road|water|pond|lily|reed|vegetat
  * instance). Keeping parts independent avoids one broad box around a whole building;
  * world transforms, including rotation and per-instance transforms, are baked into each box.
  * Only explicitly non-solid scenery such as terrain, decals and foliage is omitted.
- * Boxes whose `source` has a hand-edited override in the 3D viewer return the edited
- * values, so designer tweaks flow straight into Rapier colliders on every rebuild.
  */
 export function buildCampCollisionBounds(root: THREE.Group): CampCollisionBounds[] {
   root.updateWorldMatrix(true, true);
@@ -126,14 +122,7 @@ export function buildCampCollisionBounds(root: THREE.Group): CampCollisionBounds
       localSize.x * Math.abs(worldScale.x) * 0.5,
       localSize.y * Math.abs(worldScale.y) * 0.5,
       localSize.z * Math.abs(worldScale.z) * 0.5
-    ).max(new THREE.Vector3(0.035, 0.04, 0.035));
-    // The authored forest and scenery extend well past the playable square. Keeping those
-    // remote props in Rapier creates irrelevant, map-spanning collision clutter; the world
-    // edge itself remains controlled by the shared player clamp at +/- this extent.
-    if (
-      Math.abs(worldCenter.x) > GAMEPLAY_WORLD_HALF_EXTENT ||
-      Math.abs(worldCenter.z) > GAMEPLAY_WORLD_HALF_EXTENT
-    ) return;
+    ).max(new THREE.Vector3(0.015, 0.015, 0.015));
     bounds.push({ center: worldCenter.clone(), halfExtents, rotation: worldRotation.clone(), source, kind });
   };
 
@@ -165,7 +154,7 @@ export function buildCampCollisionBounds(root: THREE.Group): CampCollisionBounds
     }
     if (geometry) addBounds(geometry, object.matrixWorld, sourcePath, kind);
   });
-  return boundingBoxOverrides.apply(bounds);
+  return bounds;
 }
 
 interface DriftingLeaf {
