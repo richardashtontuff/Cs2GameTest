@@ -17,6 +17,9 @@ import {
 import { soundManager } from '../utils/audio';
 import { cloneModelObject } from '../utils/modelClone';
 import type { CampCollisionBounds, CampResult } from '../world/LumberCamp';
+import { buildCampCollisionBounds } from '../world/LumberCamp';
+import { boundingBoxOverrides } from '../world/BoundingBoxOverrides';
+import { BoundingBoxEditor } from '../world/BoundingBoxEditor';
 import { createAtmosphere, ATMOSPHERE_PRESETS } from '../world/Atmosphere';
 import { loadAuthoredTextures } from '../world/TextureLoader';
 import { RaytracedLightingPipeline } from '../world/RaytracedLightingPipeline';
@@ -614,6 +617,34 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
   const physicsWorldRef = useRef<PhysicsWorld | null>(null);
   const campRef = useRef<CampResult | null>(null);
   const campCollisionBoundsRef = useRef<CampCollisionBounds[]>([]);
+  const boundsEditorRef = useRef<BoundingBoxEditor | null>(null);
+  const [boundsEditEnabled, setBoundsEditEnabled] = useState(
+    () => typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('editBounds') === '1'
+  );
+  const boundsEditEnabledRef = useRef(boundsEditEnabled);
+  boundsEditEnabledRef.current = boundsEditEnabled;
+  const [selectedBoundsSource, setSelectedBoundsSource] = useState<string | null>(null);
+  const [boundsEditMode, setBoundsEditMode] = useState<'translate' | 'rotate' | 'scale'>('translate');
+
+  /**
+   * Rebuild the Rapier static colliders from the current arena ledges plus camp prop
+   * bounds (with any hand-edited bounding-box overrides applied). Called whenever the
+   * world loads, the arena resets, or a box is edited in the Studio bounds editor.
+   */
+  const refreshStaticColliders = () => {
+    const environment = boundingBoxOverrides.apply(campCollisionBoundsRef.current.map((bound) => ({
+      center: bound.center.clone(),
+      halfExtents: bound.halfExtents.clone(),
+      rotation: bound.rotation.clone(),
+      source: bound.source,
+      kind: bound.kind,
+    })));
+    physicsWorldRef.current?.setStaticWorldColliders(cratesRef.current, environment);
+    useEngineStore.getState().updateTelemetry({
+      bvhColliderCount:
+        physicsWorldRef.current?.getColliderCount() ?? cratesRef.current.length + environment.length + 2,
+    });
+  };
   const atmosphereRef = useRef<ReturnType<typeof createAtmosphere> | null>(null);
   const solidCollidersRef = useRef<THREE.Object3D[]>([]);
   const gemsRef = useRef<THREE.Mesh[]>([]);

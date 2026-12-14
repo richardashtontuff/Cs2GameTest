@@ -2,6 +2,18 @@ import * as THREE from 'three';
 import RAPIER from '@dimforge/rapier3d-compat';
 import { GAMEPLAY_WORLD_HALF_EXTENT } from './WorldBounds';
 
+/**
+ * Every static collider in the game is an oriented box — the geometry simplifier has
+ * reduced the world to primitives, so collision only needs (center, half-extents, yaw).
+ * Arena ledges and camp props share this one spec instead of two parallel pipelines.
+ */
+export interface StaticBoxColliderSpec {
+  center: { x: number; y: number; z: number };
+  halfExtents: { x: number; y: number; z: number };
+  rotation?: { x: number; y: number; z: number; w: number };
+}
+
+/** Axis-aligned footprint used by arena ledge/climb gameplay logic. */
 export interface ArenaColliderSpec {
   minX: number;
   maxX: number;
@@ -10,10 +22,15 @@ export interface ArenaColliderSpec {
   height: number;
 }
 
-export interface StaticBoxColliderSpec {
-  center: { x: number; y: number; z: number };
-  halfExtents: { x: number; y: number; z: number };
-  rotation?: { x: number; y: number; z: number; w: number };
+/** Convert an axis-aligned arena footprint into the unified oriented-box collider spec. */
+export function arenaSpecToBox(crate: ArenaColliderSpec): StaticBoxColliderSpec {
+  const hx = Math.max((crate.maxX - crate.minX) * 0.5, 0.05);
+  const hy = Math.max(crate.height * 0.5, 0.05);
+  const hz = Math.max((crate.maxZ - crate.minZ) * 0.5, 0.05);
+  return {
+    center: { x: (crate.minX + crate.maxX) * 0.5, y: hy, z: (crate.minZ + crate.maxZ) * 0.5 },
+    halfExtents: { x: hx, y: hy, z: hz },
+  };
 }
 
 const PLAYER_HALF_HEIGHT = 0.55;
@@ -29,8 +46,7 @@ export class PhysicsWorld {
   private controller: RAPIER.KinematicCharacterController;
   private playerBody: RAPIER.RigidBody;
   private playerCollider: RAPIER.Collider;
-  private arenaColliders: RAPIER.Collider[] = [];
-  private environmentColliders: RAPIER.Collider[] = [];
+  private staticColliders: RAPIER.Collider[] = [];
   private disposed = false;
 
   private constructor(
@@ -83,31 +99,28 @@ export class PhysicsWorld {
     return new PhysicsWorld(world, controller, playerBody, playerCollider);
   }
 
-  public setStaticWorldColliders(crates: ArenaColliderSpec[], environment: StaticBoxColliderSpec[] = []): void {
+  /**
+   * Rebuild every static obstacle collider from unified oriented-box specs. Arena ledges
+   * are converted through `arenaSpecToBox` so both sources share one insertion path, and
+   * invalid boxes (non-finite or non-positive extents) are skipped rather than corrupting
+   * the Rapier broad phase.
+   */
+  public setStaticWorldColliders(
+    crates: ArenaColliderSpec[] = [],
+    environment: StaticBoxColliderSpec[] = []
+  ): void {
     if (this.disposed) return;
-    for (const c of [...this.arenaColliders, ...this.environmentColliders]) {
-      this.world.removeCollider(c, false);
+    for (const collider of this.staticColliders) {
+      this.world.removeCollider(collider, false);
     }
-    this.arenaColliders = [];
-    this.environmentColliders = [];
+    this.staticColliders = [];
 
-    for (const crate of crates) {
-      const hx = Math.max((crate.maxX - crate.minX) * 0.5, 0.05);
-      const hy = Math.max(crate.height * 0.5, 0.05);
-      const hz = Math.max((crate.maxZ - crate.minZ) * 0.5, 0.05);
-      const cx = (crate.minX + crate.maxX) * 0.5;
-      const cy = hy;
-      const cz = (crate.minZ + crate.maxZ) * 0.5;
-      const col = this.world.createCollider(
-        RAPIER.ColliderDesc.cuboid(hx, hy, hz)
-          .setTranslation(cx, cy, cz)
-          .setFriction(0.75)
-          .setRestitution(0)
-      );
-      this.arenaColliders.push(col);
-    }
+    const boxes: StaticBoxColliderSpec[] = [
+      ...crates.map(arenaSpecToBox),
+      ...environment,
+    ];
 
-    for (const box of environment) {
+    for (const box of boxes) {
       const { x: hx, y: hy, z: hz } = box.halfExtents;
       const { x: cx, y: cy, z: cz } = box.center;
       const rotation = box.rotation ?? { x: 0, y: 0, z: 0, w: 1 };
@@ -116,7 +129,7 @@ export class PhysicsWorld {
         ![hx, hy, hz, cx, cy, cz, rotation.x, rotation.y, rotation.z, rotation.w].every(Number.isFinite) ||
         hx <= 0 || hy <= 0 || hz <= 0 || rotationLength < 1e-6
       ) continue;
-      const col = this.world.createCollider(
+      const collider = this.world.createCollider(
         RAPIER.ColliderDesc.cuboid(hx, hy, hz)
           .setTranslation(cx, cy, cz)
           .setRotation({
@@ -128,7 +141,7 @@ export class PhysicsWorld {
           .setFriction(0.78)
           .setRestitution(0)
       );
-      this.environmentColliders.push(col);
+      this.staticColliders.push(collider);
     }
     this.world.step();
   }
@@ -202,8 +215,8 @@ export class PhysicsWorld {
   }
 
   public getColliderCount(): number {
-    // Arena obstacles plus the static ground and player capsule.
-    return this.arenaColliders.length + this.environmentColliders.length + 2;
+    // Static obstacle boxes plus the static ground and player capsule.
+    return this.staticColliders.length + 2;
   }
 
   public dispose(): void {
