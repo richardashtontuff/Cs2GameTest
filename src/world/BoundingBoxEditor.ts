@@ -15,9 +15,9 @@ import { boundingBoxOverrides } from './BoundingBoxOverrides';
 // Keep proxies on Three.js' default camera layer so their wireframes render without
 // changing the shared camera mask. The raycaster only tests the proxy list below.
 const SELECTABLE_LAYERS = 0;
-const COLOR_DEFAULT = 0x64748b;
+const COLOR_DEFAULT = 0x22d3ee;
 const COLOR_SELECTED = 0xf59e0b;
-const COLOR_OVERRIDDEN = 0x22d3ee;
+const COLOR_OVERRIDDEN = 0xa3e635;
 
 export class BoundingBoxEditor {
   public readonly group = new THREE.Group();
@@ -29,13 +29,18 @@ export class BoundingBoxEditor {
   private readonly raycaster = new THREE.Raycaster();
   private readonly pointer = new THREE.Vector2();
   private readonly camera: THREE.Camera;
+  private dragging = false;
   private readonly onOverrideChanged = () => this.refreshProxies();
+
+  public get isDragging(): boolean {
+    return this.dragging;
+  }
 
   constructor(
     scene: THREE.Scene,
     camera: THREE.Camera,
     domElement: HTMLElement,
-    orbitControls: OrbitControls,
+    private readonly orbitControls: OrbitControls,
     private readonly onBoundsEdited: () => void
   ) {
     this.camera = camera;
@@ -48,8 +53,10 @@ export class BoundingBoxEditor {
         color,
         wireframe: true,
         transparent: true,
-        opacity: color === COLOR_DEFAULT ? 0.35 : 0.95,
+        opacity: color === COLOR_DEFAULT ? 0.82 : 1,
         depthTest: false,
+        depthWrite: false,
+        toneMapped: false,
       });
     }
 
@@ -63,7 +70,8 @@ export class BoundingBoxEditor {
     helper.userData.collisionExclude = true;
     scene.add(helper);
     this.transformControls.addEventListener('dragging-changed', (event) => {
-      orbitControls.enabled = !Boolean(event.value);
+      this.dragging = Boolean(event.value);
+      this.orbitControls.enabled = !this.dragging;
     });
     this.transformControls.addEventListener('objectChange', () => this.commitSelection());
 
@@ -118,6 +126,8 @@ export class BoundingBoxEditor {
   }
 
   public dispose(): void {
+    this.dragging = false;
+    this.orbitControls.enabled = true;
     boundingBoxOverrides.unsubscribe(this.onOverrideChanged);
     this.transformControls.detach();
     const helper = this.transformControls.getHelper();

@@ -2094,7 +2094,7 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
         isWeaponHolsteredRef.current = false;
         if (characterGroupRef.current) characterGroupRef.current.visible = true;
         if (fpsWeaponRef.current) fpsWeaponRef.current.visible = false;
-        controls.enabled = true;
+        controls.enabled = !Boolean(boundsEditorRef.current?.isDragging);
         controls.update();
 
         if (mixerRef.current) {
@@ -2810,8 +2810,9 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
               Reset {selectedBoundsSource ? 'Box' : 'All'}
             </button>
           </div>
-          <div className="mt-2 text-[10px] text-slate-500">
-            T/Y/U gizmo mode · L save log (dimensions of all boxes → console + clipboard) · Esc deselect
+          <div className="mt-2 text-[10px] leading-relaxed text-slate-400">
+            Drag empty space to orbit · right-drag to pan · scroll to zoom. Drag a gizmo handle to edit the selected box.
+            <br />T/Y/U changes gizmo mode · L saves dimensions · Esc deselects. All solid-object boxes are cyan; selected is orange.
           </div>
         </div>
       )}
