@@ -21,10 +21,12 @@ export type PrimitiveKind = 'box' | 'sphere' | 'cylinder' | 'cone' | 'plane' | '
 export interface PrimitiveWorldOptions {
   /** Add Three.js BoxHelpers as a visual bounds overlay. Off by default to avoid clutter. */
   showBounds?: boolean;
-  /** Build a three-mesh-bvh tree on each replacement geometry for accelerated ray queries. */
+  /** Build a three-mesh-bvh tree on each geometry for accelerated ray queries. */
   buildBvh?: boolean;
   /** Dispose original geometry/material resources after replacement (only for non-shared objects). */
   disposeSourceResources?: boolean;
+  /** Keep full detailed geometry intact while still tagging kinds and building BVH trees. */
+  preserveGeometry?: boolean;
 }
 
 export interface PrimitiveWorldReport {
@@ -278,13 +280,14 @@ export function simplifyWorldObjects(
 
     const sourceMaterialList = Array.isArray(object.material) ? object.material : [object.material];
 
-    // Preserve vegetation cards and every already-textured source mesh. Their UV layouts
-    // are authored for the original geometry; replacing these with generic primitives
-    // discards the carefully scaled UVs (especially on ground, roads, roofs, and trees).
-    // Keeping the original meshes also retains tree branch detail and alpha-cutout leaves.
-    if (kind === 'flora' || sourceMaterialList.some((material) =>
-      typeof material.userData.textureSlot === 'string' || ('map' in material && Boolean(material.map))
-    )) {
+    // Preserve full detailed geometry when requested, plus vegetation cards and already-textured meshes.
+    if (
+      options.preserveGeometry ||
+      kind === 'flora' ||
+      sourceMaterialList.some((material) =>
+        typeof material.userData.textureSlot === 'string' || ('map' in material && Boolean(material.map))
+      )
+    ) {
       if (options.buildBvh !== false) {
         const bvhGeometry = geometry as THREE.BufferGeometry & { boundsTree?: unknown; computeBoundsTree?: (options?: unknown) => unknown };
         if (!bvhGeometry.boundsTree) bvhGeometry.computeBoundsTree?.();

@@ -150,7 +150,7 @@ export default function App() {
         setInitialLoadingProgress(null);
       })
       .catch((err) => {
-        console.error('Failed to load repo FBX:', err);
+        console.warn('Optional repo FBX unavailable; using built-in CyberMech V1 avatar:', err);
         if (!cancelled) setInitialLoadingProgress(null);
       });
     }).catch((err) => {

@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { derivedTextureSlots, textureSlots } from './MaterialLibrary';
 import type { SurfaceSlot } from './MaterialLibrary';
+import { applyVegetationRepoTextures } from './Vegetation';
+import { applyGroundLushTextures } from './DetailNormal';
 
 export interface SlotMaps {
   albedo: THREE.Texture;
@@ -15,11 +17,11 @@ export type LoadReport = {
   missing: string[];
 };
 
-const TILE_METRES: Record<string, number> = {
+export const TILE_METRES: Record<SurfaceSlot, number> = {
   mud_ground: 6,
   dirt_road: 4,
   bark_pine: 2,
-  grass_forest: 5,
+  grass_forest: 4.5,
   rock_granite: 3,
   wood_planks: 2,
   log_endgrain: 1,
@@ -27,13 +29,14 @@ const TILE_METRES: Record<string, number> = {
   sandbag_burlap: 1,
   canvas_tarp: 2,
   truck_paint: 2,
-  roof_shingle: 3,
+  roof_shingle: 2.5,
   moss_overlay: 2,
 };
 
-const NON_TILING: Record<string, boolean> = {
+const NON_TILING: Partial<Record<SurfaceSlot, boolean>> = {
   canvas_tarp: true,
   log_endgrain: true,
+  moss_overlay: true,
 };
 
 const BASE = '/textures';
@@ -105,7 +108,10 @@ function applyMapsToMaterial(mat: THREE.MeshStandardMaterial, slot: SurfaceSlot,
   }
   const prevMap = mat.map;
   mat.map = maps.albedo;
-  if (maps.normal) mat.normalMap = maps.normal;
+  if (maps.normal) {
+    mat.normalMap = maps.normal;
+    if (!mat.normalScale) mat.normalScale = new THREE.Vector2(1, 1);
+  }
   if (maps.roughness) {
     mat.roughnessMap = maps.roughness;
     mat.roughness = 1;
@@ -123,14 +129,15 @@ function applySet(slot: SurfaceSlot, maps: SlotMaps) {
   const mat = textureSlots.get(slot);
   if (!mat) return;
 
-  const tile = TILE_METRES[slot] ?? 2;
+  // Keep texture repeat at (1, 1) so per-mesh world-meter UV coordinates determine
+  // real-world physical scale cleanly without double-dividing large terrain/road UVs.
   const tiling = !NON_TILING[slot];
   for (const tex of [maps.albedo, maps.normal, maps.roughness, maps.ao]) {
     if (tex) {
       tex.wrapS = tiling ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
       tex.wrapT = tiling ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
       tex.anisotropy = 8;
-      tex.repeat.set(tiling ? 1 / tile : 1, tiling ? 1 / tile : 1);
+      tex.repeat.set(1, 1);
     }
   }
 
@@ -146,6 +153,9 @@ function applySet(slot: SurfaceSlot, maps: SlotMaps) {
 export async function loadAuthoredTextures(): Promise<LoadReport[]> {
   const slots = Array.from(textureSlots.keys()) as SurfaceSlot[];
   const report: LoadReport[] = [];
+  let grassAlbedo: THREE.Texture | undefined;
+  let grassNormal: THREE.Texture | undefined;
+  let mossAlbedo: THREE.Texture | undefined;
 
   await Promise.all(
     slots.map(async (slot) => {
@@ -167,10 +177,20 @@ export async function loadAuthoredTextures(): Promise<LoadReport[]> {
         return;
       }
 
+      if (slot === 'grass_forest') {
+        grassAlbedo = albedo;
+        if (normal) grassNormal = normal;
+      } else if (slot === 'moss_overlay') {
+        mossAlbedo = albedo;
+      }
+
       applySet(slot, { albedo, normal: normal ?? undefined, roughness: roughness ?? undefined, ao: ao ?? undefined });
       report.push({ slot, loaded, missing });
     })
   );
+
+  applyVegetationRepoTextures({ grassAlbedo, grassNormal, mossAlbedo });
+  applyGroundLushTextures({ grassAlbedo, mossAlbedo });
 
   const done = report.filter((r) => r.loaded.includes('albedo')).length;
   // eslint-disable-next-line no-console

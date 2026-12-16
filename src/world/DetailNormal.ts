@@ -2,14 +2,54 @@ import * as THREE from 'three';
 import CustomShaderMaterial from 'three-custom-shader-material/vanilla';
 
 /**
- * High-frequency ground detail-normal + dampness roughness modulation built cleanly
- * on `three-custom-shader-material/vanilla` (`MeshStandardMaterial`).
+ * High-frequency ground detail-normal + lush moss/grass/humus ground blending built on
+ * `three-custom-shader-material/vanilla` (`MeshStandardMaterial`).
  *
- * Uses world-space XZ UVs (`vGroundWorldPos.xz`) rather than `vNormalMapUv`, avoiding
- * Three.js preprocessor macro edge cases when base normal/color maps swap dynamically.
+ * Uses world-space XZ UVs (`vGroundWorldPos.xz`) so the ground transitions organically
+ * from damp compound earth into lush mossy woodland floor and autumn humus.
  */
 
 let detailNormalTex: THREE.Texture | null = null;
+let fallbackGrassTex: THREE.DataTexture | null = null;
+let fallbackMossTex: THREE.DataTexture | null = null;
+
+const groundLushUniforms: {
+  uGrassAlbedo: { value: THREE.Texture };
+  uMossAlbedo: { value: THREE.Texture };
+} = (() => {
+  fallbackGrassTex = new THREE.DataTexture(new Uint8Array([54, 72, 36, 255]), 1, 1, THREE.RGBAFormat);
+  fallbackGrassTex.wrapS = THREE.RepeatWrapping;
+  fallbackGrassTex.wrapT = THREE.RepeatWrapping;
+  fallbackGrassTex.colorSpace = THREE.SRGBColorSpace;
+  fallbackGrassTex.needsUpdate = true;
+
+  fallbackMossTex = new THREE.DataTexture(new Uint8Array([48, 76, 30, 180]), 1, 1, THREE.RGBAFormat);
+  fallbackMossTex.wrapS = THREE.RepeatWrapping;
+  fallbackMossTex.wrapT = THREE.RepeatWrapping;
+  fallbackMossTex.colorSpace = THREE.SRGBColorSpace;
+  fallbackMossTex.needsUpdate = true;
+
+  return {
+    uGrassAlbedo: { value: fallbackGrassTex },
+    uMossAlbedo: { value: fallbackMossTex },
+  };
+})();
+
+export function applyGroundLushTextures(maps: {
+  grassAlbedo?: THREE.Texture;
+  mossAlbedo?: THREE.Texture;
+}): void {
+  if (maps.grassAlbedo) {
+    maps.grassAlbedo.wrapS = THREE.RepeatWrapping;
+    maps.grassAlbedo.wrapT = THREE.RepeatWrapping;
+    groundLushUniforms.uGrassAlbedo.value = maps.grassAlbedo;
+  }
+  if (maps.mossAlbedo) {
+    maps.mossAlbedo.wrapS = THREE.RepeatWrapping;
+    maps.mossAlbedo.wrapT = THREE.RepeatWrapping;
+    groundLushUniforms.uMossAlbedo.value = maps.mossAlbedo;
+  }
+}
 
 function buildDetailNormal(size = 256): THREE.Texture {
   const c = document.createElement('canvas');
@@ -58,7 +98,7 @@ function buildDetailNormal(size = 256): THREE.Texture {
   }
 
   const at = (x: number, y: number) => height[((y + size) % size) * size + ((x + size) % size)];
-  const strength = 2.2;
+  const strength = 2.4;
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
       const dx = (at(x + 1, y) - at(x - 1, y)) * strength;
@@ -100,6 +140,8 @@ void main() {
 
 const DETAIL_GROUND_FRAG = /* glsl */ `
 uniform sampler2D uDetailNormal;
+uniform sampler2D uGrassAlbedo;
+uniform sampler2D uMossAlbedo;
 uniform float uDetailScale;
 uniform float uDetailStrength;
 varying vec3 vGroundWorldPos;
@@ -113,21 +155,47 @@ void main() {
   vec3 perturbView = (viewMatrix * vec4(dN.x, 0.0, dN.y, 0.0)).xyz;
   csm_FragNormal = normalize(csm_FragNormal + perturbView);
 
-  // Subtle macro dampness patches lower roughness so wet mud catches sky speculars
+  // Rich organic woodland floor blend: dark humus + grass turf + moss cushions + autumn leaf tint
+  vec3 grassCol = texture2D(uGrassAlbedo, vGroundWorldPos.xz / 4.2).rgb;
+  vec4 mossSample = texture2D(uMossAlbedo, vGroundWorldPos.xz / 3.4);
+
+  float macroA = sin(vGroundWorldPos.x * 0.27 + cos(vGroundWorldPos.z * 0.23)) * 0.5 + 0.5;
+  float macroB = cos(vGroundWorldPos.z * 0.58 - vGroundWorldPos.x * 0.49) * 0.5 + 0.5;
+  float micro = sin(vGroundWorldPos.x * 2.1 + vGroundWorldPos.z * 1.7) * 0.5 + 0.5;
+  float distCenter = length(vGroundWorldPos.xz);
+  float centerLush = mix(0.32, 0.96, smoothstep(2.5, 13.0, distCenter));
+
+  // Darken bare mud toward damp forest humus before layering lush moss & grass turf
+  vec3 humusBase = csm_DiffuseColor.rgb * vec3(0.68, 0.62, 0.54);
+  float grassMask = clamp((macroA * 0.65 + macroB * 0.35) * centerLush, 0.14, 0.92);
+  vec3 lushFloor = mix(humusBase, grassCol * vec3(0.95, 1.04, 0.86), grassMask);
+
+  // Moss cushions in damp pockets
+  float mossPocket = smoothstep(0.36, 0.82, macroB * 0.7 + micro * 0.3) * clamp(mossSample.a * 1.15, 0.25, 0.95) * centerLush;
+  vec3 mossTint = max(mossSample.rgb, vec3(0.14, 0.24, 0.08)) * vec3(0.82, 1.08, 0.66);
+  lushFloor = mix(lushFloor, mossTint, mossPocket * 0.65);
+
+  // Subtle warm fallen-leaf humus mottling matching the autumn leaf carpet
+  float leafBed = smoothstep(0.55, 0.92, macroA * 0.5 + (1.0 - macroB) * 0.5) * centerLush;
+  lushFloor = mix(lushFloor, vec3(0.31, 0.19, 0.10), leafBed * 0.26);
+
+  csm_DiffuseColor.rgb = lushFloor;
+
+  // Damp humus & mossy pockets modulate roughness naturally
   float dampPatch = sin(vGroundWorldPos.x * 0.23) * cos(vGroundWorldPos.z * 0.19) * 0.5 + 0.5;
-  float wetness = smoothstep(0.58, 0.92, dampPatch) * 0.36;
-  csm_Roughness = clamp(csm_Roughness * (1.0 - wetness), 0.18, 1.0);
+  float wetness = smoothstep(0.54, 0.9, dampPatch) * 0.38;
+  csm_Roughness = clamp(csm_Roughness * (1.0 - wetness), 0.22, 1.0);
 }
 `;
 
 /**
  * Builds a unique `CustomShaderMaterial` cloned from `mud_ground` with crisp
- * world-space micro-normal relief and dampness roughness variation.
+ * world-space micro-normal relief and lush moss/grass/humus floor blending.
  */
 export function createDetailGroundMaterial(
   baseSlotMat: THREE.MeshStandardMaterial,
   detailScale = 0.45,
-  strength = 0.65
+  strength = 0.42
 ): THREE.MeshStandardMaterial {
   const clonedBase = baseSlotMat.clone();
   const detailTex = getDetailNormal();
@@ -138,10 +206,12 @@ export function createDetailGroundMaterial(
     fragmentShader: DETAIL_GROUND_FRAG,
     uniforms: {
       uDetailNormal: { value: detailTex },
+      uGrassAlbedo: groundLushUniforms.uGrassAlbedo,
+      uMossAlbedo: groundLushUniforms.uMossAlbedo,
       uDetailScale: { value: detailScale },
       uDetailStrength: { value: strength },
     },
-    cacheKey: () => `ground-detail-csm-v2-${detailScale}-${strength}`,
+    cacheKey: () => `ground-detail-lush-csm-v3-${detailScale}-${strength}`,
   });
 
   const out = csm as unknown as THREE.MeshStandardMaterial;
@@ -154,4 +224,8 @@ export function createDetailGroundMaterial(
 export function disposeDetailNormals() {
   detailNormalTex?.dispose();
   detailNormalTex = null;
+  fallbackGrassTex?.dispose();
+  fallbackGrassTex = null;
+  fallbackMossTex?.dispose();
+  fallbackMossTex = null;
 }

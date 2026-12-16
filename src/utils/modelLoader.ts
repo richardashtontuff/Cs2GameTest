@@ -387,8 +387,9 @@ export async function loadChunkedFbxFromUrls(
 
   for (let i = 0; i < partUrls.length; i++) {
     const res = await fetch(partUrls[i]);
-    if (!res.ok) {
-      throw new Error(`Failed to fetch model chunk ${i + 1}/${partUrls.length} (${res.status})`);
+    const contentType = res.headers.get('content-type') || '';
+    if (!res.ok || /text\/html/i.test(contentType)) {
+      throw new Error(`Optional model chunk ${partUrls[i]} unavailable (${res.status})`);
     }
     const ab = await res.arrayBuffer();
     const u8 = new Uint8Array(ab);
@@ -453,8 +454,9 @@ export async function loadChunkedRawObject(partUrls: string[]): Promise<THREE.Ob
 
   for (let i = 0; i < partUrls.length; i++) {
     const res = await fetch(partUrls[i]);
-    if (!res.ok) {
-      throw new Error(`Failed to fetch prop chunk ${i + 1}/${partUrls.length} (${res.status})`);
+    const contentType = res.headers.get('content-type') || '';
+    if (!res.ok || /text\/html/i.test(contentType)) {
+      throw new Error(`Optional prop chunk ${partUrls[i]} unavailable (${res.status})`);
     }
     const u8 = new Uint8Array(await res.arrayBuffer());
     buffers.push(u8);

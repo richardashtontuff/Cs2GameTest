@@ -1,6 +1,14 @@
 import * as THREE from 'three';
+import CustomShaderMaterial from 'three-custom-shader-material/vanilla';
 import { getMaterial } from './MaterialLibrary';
-import { getNeedleMaterial, mergeGeometries, remapUVs } from './Vegetation';
+import {
+  ensureVegetationInteractionUniforms,
+  getNeedleMaterial,
+  mergeGeometries,
+  remapUVs,
+  WIND_VERT_SHADER,
+} from './Vegetation';
+import { waterSharedUniforms } from './WaterShader';
 
 /**
  * Instanced conifer forest.
@@ -125,6 +133,13 @@ function buildTrunk(spec: ArchetypeSpec): THREE.BufferGeometry {
     pos.setX(i, pos.getX(i) * flare + bendX);
     pos.setZ(i, pos.getZ(i) * flare);
   }
+  const uv = geo.attributes.uv as THREE.BufferAttribute;
+  for (let i = 0; i < uv.count; i++) {
+    // Average conifer height is ~16–20 m with bark tiling every 2 m vertically
+    uv.setXY(i, uv.getX(i), uv.getY(i) * 8);
+  }
+  uv.needsUpdate = true;
+  geo.userData.shaftRadiusFraction = 0.0185;
   geo.computeVertexNormals();
   return geo;
 }
@@ -235,15 +250,16 @@ function getArchetype(kind: TreeKind): ArchetypeGeometries {
 
       if (dead) continue;
 
-      // Needle cards at the tip
+      // Needle cards at the tip (3 intersecting angles for fuller 3D silhouette)
       const [tipX, tipY] = branchPoint(1, len, spec);
       const tip = new THREE.Vector3(tipX, tipY + y, 0).applyAxisAngle(new THREE.Vector3(0, 1, 0), az);
       const dir = new THREE.Vector3(1, -spec.droop * 0.45, 0).normalize().applyAxisAngle(new THREE.Vector3(0, 1, 0), az);
       const cell = spec.needleCells[(rng() * spec.needleCells.length) | 0];
-      const cw = len * 1.15;
-      const ch = len * 0.6;
-      foliageGeos.push(buildNeedleCard(tip, dir, cw, ch, rng() * 0.6, cell));
-      foliageGeos.push(buildNeedleCard(tip, dir, cw * 0.85, ch * 0.85, Math.PI / 2 + rng() * 0.6, cell));
+      const cw = len * 1.28;
+      const ch = len * 0.68;
+      foliageGeos.push(buildNeedleCard(tip, dir, cw, ch, rng() * 0.5, cell));
+      foliageGeos.push(buildNeedleCard(tip, dir, cw * 0.9, ch * 0.9, Math.PI / 3 + rng() * 0.5, cell));
+      foliageGeos.push(buildNeedleCard(tip, dir, cw * 0.85, ch * 0.85, (Math.PI * 2) / 3 + rng() * 0.5, cell));
     }
   }
 
@@ -261,7 +277,7 @@ function getArchetype(kind: TreeKind): ArchetypeGeometries {
   for (let i = 0; i < skirts; i++) {
     const t = i / (skirts - 1);
     const r = spec.maxR * (1 - t * 0.88);
-    const cone = new THREE.ConeGeometry(r, layerH, 9, 1);
+    const cone = new THREE.ConeGeometry(r, layerH, 9, 3);
     cone.translate(0, spec.crownBase + t * (crownH - layerH * 0.55) + layerH * 0.5, 0);
     farGeos.push(cone);
   }
@@ -281,18 +297,30 @@ function getArchetype(kind: TreeKind): ArchetypeGeometries {
 
 let farFoliageMat: THREE.MeshStandardMaterial | null = null;
 
-/** Far-LOD crown material: flat-shaded, tinted per instance via instanceColor.
+/** Far-LOD crown material: flat-shaded with synchronized canopy wind sway.
  *
  * The green is baked into the material colour and instanceColor is a greyscale multiplier,
  * so the crowns are green even if instance colours are unavailable — never white. */
 function getFarFoliageMaterial(): THREE.MeshStandardMaterial {
   if (farFoliageMat) return farFoliageMat;
-  farFoliageMat = new THREE.MeshStandardMaterial({
+  const shared = ensureVegetationInteractionUniforms();
+  farFoliageMat = new CustomShaderMaterial({
+    baseMaterial: THREE.MeshStandardMaterial,
     color: 0x2c4a24,
     roughness: 0.95,
     metalness: 0,
     flatShading: true,
-  });
+    vertexShader: WIND_VERT_SHADER,
+    uniforms: {
+      uWaterTime: waterSharedUniforms.uWaterTime,
+      uWindStrength: { value: 0.28 },
+      uPlayerPosition: shared.uPlayerPosition,
+      uPlayerVelocity: shared.uPlayerVelocity,
+      uInteractionStrength: shared.uInteractionStrength,
+      uIsTree: { value: 1.0 },
+    },
+    cacheKey: () => 'far-foliage-wind-csm-v1',
+  }) as unknown as THREE.MeshStandardMaterial;
   return farFoliageMat;
 }
 
@@ -333,7 +361,11 @@ export function createForest(trees: TreeInstance[]): THREE.Group {
 
     const trunkMesh = new THREE.InstancedMesh(arch.trunk, barkMat, list.length);
     trunkMesh.name = `physical-tree-trunks-${kind}-${lod}`;
-    trunkMesh.userData.collisionInstances = true;
+    if (kind !== 'young') {
+      trunkMesh.userData.collisionInstances = true;
+    } else {
+      trunkMesh.userData.collisionExclude = true;
+    }
     // Far-LOD silhouettes are numerous and contribute very little visible shadow detail.
     // Keep crisp tree shadows in the near field while avoiding thousands of unnecessary
     // shadow-map triangles at the forest boundary.

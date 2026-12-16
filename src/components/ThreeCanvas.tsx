@@ -21,6 +21,7 @@ import { createAtmosphere, ATMOSPHERE_PRESETS } from '../world/Atmosphere';
 import { loadAuthoredTextures } from '../world/TextureLoader';
 import { RaytracedLightingPipeline } from '../world/RaytracedLightingPipeline';
 import { simplifyWorldObjects } from '../world/PrimitiveWorld';
+import { createCompoundSupplyCrate } from '../world/WorldPropKit';
 import type { PhysicsWorld } from '../world/PhysicsWorld';
 import { canStartMantle } from '../world/ClimbRules';
 import { useEngineStore } from '../store/useEngineStore';
@@ -611,15 +612,19 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
 
   // Arena entities
   const arenaGroupRef = useRef<THREE.Group | null>(null);
+  const gridHelperRef = useRef<THREE.GridHelper | null>(null);
   const ledgeBatchedRef = useRef<THREE.BatchedMesh | null>(null);
   const physicsWorldRef = useRef<PhysicsWorld | null>(null);
   const campRef = useRef<CampResult | null>(null);
   const campCollisionBoundsRef = useRef<CampResult['collisionBounds']>([]);
+  const arenaSolidMeshesRef = useRef<THREE.Object3D[]>([]);
+  const campSolidMeshesRef = useRef<THREE.Object3D[]>([]);
 
-  /** Rebuild static colliders after the camp or arena objects are refreshed. */
+  /** Rebuild static colliders and solid raycast targets after camp or arena objects refresh. */
   const refreshStaticColliders = () => {
     const environment = campCollisionBoundsRef.current;
     physicsWorldRef.current?.setStaticWorldColliders(cratesRef.current, environment);
+    solidCollidersRef.current = [...arenaSolidMeshesRef.current, ...campSolidMeshesRef.current];
     useEngineStore.getState().updateTelemetry({
       bvhColliderCount:
         physicsWorldRef.current?.getColliderCount() ?? cratesRef.current.length + environment.length + 2,
@@ -638,26 +643,48 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
     const container = containerRef.current;
     if (!container) return;
 
-    // Detect the GPU on the actual renderer canvas instead of creating and forcibly
-    // losing a throwaway WebGL context. Reusing this context avoids context churn (and
-    // intermittent CONTEXT_LOST errors in constrained preview browsers).
-    const rendererCanvas = document.createElement('canvas');
-    const rendererContext = rendererCanvas.getContext('webgl2', {
-      alpha: false,
-      antialias: true,
-      depth: true,
-      stencil: false,
-      premultipliedAlpha: true,
-      preserveDrawingBuffer: false,
-      powerPreference: 'high-performance',
-    });
+    let frameId = 0;
+    let disposed = false;
+
+    const initWidth = Math.max(container.clientWidth, 1);
+    const initHeight = Math.max(container.clientHeight, 1);
+
+    const createRendererWithFallback = (): THREE.WebGLRenderer | null => {
+      const attempts: THREE.WebGLRendererParameters[] = [
+        { alpha: false, antialias: true, depth: true, stencil: false, powerPreference: 'high-performance' },
+        { alpha: false, antialias: false, depth: true, stencil: false, powerPreference: 'default', failIfMajorPerformanceCaveat: false },
+        { antialias: false },
+      ];
+      for (const params of attempts) {
+        try {
+          const candidate = new THREE.WebGLRenderer(params);
+          const gl = candidate.getContext();
+          if (gl && !gl.isContextLost()) {
+            return candidate;
+          }
+          candidate.dispose();
+        } catch {
+          // Try next fallback configuration on a fresh canvas
+        }
+      }
+      return null;
+    };
+
+    const renderer = createRendererWithFallback();
+    if (!renderer) {
+      console.error('WebGL renderer initialization failed across all fallback configurations.');
+      setRendererError('WebGL could not be initialized in this browser or preview. Try enabling hardware acceleration or using a browser with WebGL support.');
+      return;
+    }
+    setRendererError(null);
+
     const isSoftwareGl = (() => {
       try {
-        if (!rendererContext) return true;
-        const ext = rendererContext.getExtension('WEBGL_debug_renderer_info');
-        const param = ext ? ext.UNMASKED_RENDERER_WEBGL : rendererContext.RENDERER;
-        const gpu = String(rendererContext.getParameter(param));
-        return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+        const gl = renderer.getContext();
+        const ext = gl.getExtension('WEBGL_debug_renderer_info');
+        const unmasked = ext ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) ?? '') : '';
+        const masked = String(gl.getParameter(gl.RENDERER) ?? '');
+        return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(`${unmasked} ${masked}`);
       } catch {
         return false;
       }
@@ -670,7 +697,7 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
 
     const camera = new THREE.PerspectiveCamera(
       68,
-      container.clientWidth / Math.max(container.clientHeight, 1),
+      initWidth / initHeight,
       0.1,
       500
     );
@@ -687,29 +714,17 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
     fpsWeaponRef.current = fpsWeapon;
     fpsMuzzleFlashRef.current = muzzleFlash;
 
-    let renderer: THREE.WebGLRenderer;
-    try {
-      renderer = new THREE.WebGLRenderer({
-        canvas: rendererCanvas,
-        context: rendererContext ?? undefined,
-        antialias: true,
-        powerPreference: 'high-performance',
-      });
-      setRendererError(null);
-    } catch (error) {
-      console.error('WebGL renderer initialization failed:', error);
-      setRendererError('WebGL could not be initialized in this browser or preview. Try enabling hardware acceleration or using a browser with WebGL support.');
-      return;
-    }
-    renderer.setSize(container.clientWidth, container.clientHeight);
+    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 1.5));
+    renderer.setSize(initWidth, initHeight);
+    renderer.domElement.style.display = 'block';
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.1;
-    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 1.5));
     renderer.shadowMap.enabled = !isSoftwareGl;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     container.appendChild(renderer.domElement);
     rendererRef.current = renderer;
+
     let assetLoaderModule: typeof import('../utils/modelLoader') | null = null;
     void import('../utils/modelLoader').then((module) => {
       assetLoaderModule = module;
@@ -732,25 +747,38 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
     });
     atmosphereRef.current = atmosphere;
 
-    try {
-      const pipeline = new RaytracedLightingPipeline(
-        renderer,
-        scene,
-        camera,
-        container.clientWidth,
-        Math.max(container.clientHeight, 1),
-        isSoftwareGl
-      );
-      pipelineRef.current = pipeline;
-      const initDiag = pipeline.getDiagnostics();
-      onUpdateDiagnosticsRef.current?.(initDiag);
-      useEngineStore.getState().setLightingDiagnostics(initDiag);
-    } catch (error) {
-      // Post-processing is an enhancement, not a boot requirement. Keep rendering the
-      // game with Three's built-in ACES tone mapping if an extension/shader is unsupported.
-      console.error('Post-processing initialization failed; using direct renderer:', error);
+    if (renderer.capabilities.isWebGL2) {
+      try {
+        const pipeline = new RaytracedLightingPipeline(
+          renderer,
+          scene,
+          camera,
+          initWidth,
+          initHeight,
+          isSoftwareGl
+        );
+        const initDiag = pipeline.getDiagnostics();
+        if (initDiag.allShadersValid) {
+          pipelineRef.current = pipeline;
+          onUpdateDiagnosticsRef.current?.(initDiag);
+          useEngineStore.getState().setLightingDiagnostics(initDiag);
+        } else {
+          console.warn('Post-processing GLSL validation failed; using direct renderer:', initDiag.compileErrors);
+          pipeline.dispose();
+          pipelineRef.current = null;
+          renderer.toneMapping = THREE.ACESFilmicToneMapping;
+          useEngineStore.getState().setLightingDiagnostics(null);
+        }
+      } catch (error) {
+        // Post-processing is an enhancement, not a boot requirement. Keep rendering the
+        // game with Three's built-in ACES tone mapping if an extension/shader is unsupported.
+        console.error('Post-processing initialization failed; using direct renderer:', error);
+        pipelineRef.current = null;
+        renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        useEngineStore.getState().setLightingDiagnostics(null);
+      }
+    } else {
       pipelineRef.current = null;
-      renderer.toneMapping = THREE.ACESFilmicToneMapping;
       useEngineStore.getState().setLightingDiagnostics(null);
     }
 
@@ -768,15 +796,17 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
     controls.maxDistance = 45;
     controlsRef.current = controls;
 
-    // Ground & Grid
+    // Ground & Grid (visible in Studio inspector, hidden in realistic Game map)
     const gridHelper = new THREE.GridHelper(120, 60, 0x4f46e5, 0x1e293b);
     gridHelper.position.y = 0.005;
+    gridHelper.visible = modeRef.current === 'studio';
     scene.add(gridHelper);
+    gridHelperRef.current = gridHelper;
 
     // Defer the procedural world builder so the renderer and UI can start before the
     // large prop/vegetation module is parsed. The world still builds locally in-browser.
     void import('../world/LumberCamp')
-      .then(({ buildLumberCamp }) => {
+      .then(({ buildLumberCamp, collectCampSolidRayMeshes }) => {
         if (disposed) return;
         const camp = buildLumberCamp({
           playRadius: 22,
@@ -787,6 +817,7 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
         scene.add(camp.root);
         campRef.current = camp;
         campCollisionBoundsRef.current = camp.collisionBounds;
+        campSolidMeshesRef.current = collectCampSolidRayMeshes(camp.root);
         refreshStaticColliders();
         void loadAuthoredTextures();
       })
@@ -931,14 +962,15 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
       });
 
       const aliveGroups = dronesRef.current.filter((d) => d.alive).map((d) => d.group);
-      const hits = shootRaycaster.intersectObjects(aliveGroups, true);
+      const rayTargets: THREE.Object3D[] = [...aliveGroups, ...solidCollidersRef.current];
+      const hits = shootRaycaster.intersectObjects(rayTargets, true);
       if (hits.length > 0) {
         const hitPoint = hits[0].point;
         let hitObj: THREE.Object3D | null = hits[0].object;
         while (hitObj && !aliveGroups.includes(hitObj as THREE.Group)) {
           hitObj = hitObj.parent;
         }
-        const drone = dronesRef.current.find((d) => d.group === hitObj);
+        const drone = hitObj ? dronesRef.current.find((d) => d.group === hitObj) : undefined;
         if (drone && drone.alive) {
           drone.hp -= 1;
           soundManager.playTargetHit();
@@ -964,6 +996,9 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
               hitMarkerTicks: prev.hitMarkerTicks + 1,
             };
           });
+        } else {
+          // Closest hit was a solid obstacle (wall, crate, boulder, trunk) — stop shot cleanly
+          spawnSparks(hitPoint, 0xfbbf24);
         }
       }
     };
@@ -1190,6 +1225,7 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
     window.addEventListener('resize', handleResize);
     const resizeObserver = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(handleResize) : null;
     resizeObserver?.observe(container);
+    const initialResizeFrame = requestAnimationFrame(handleResize);
 
     let contextLost = false;
     const handleContextLost = (ev: Event) => {
@@ -1201,9 +1237,11 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
       contextLost = false;
       // Come back at a conservative resolution after a GPU reset to avoid immediately
       // exhausting the same preview/device memory budget again.
+      const restoreW = Math.max(container.clientWidth, 1);
+      const restoreH = Math.max(container.clientHeight, 1);
       renderer.setPixelRatio(Math.min(renderer.getPixelRatio(), 1.0));
-      renderer.setSize(container.clientWidth, container.clientHeight);
-      pipelineRef.current?.resize(container.clientWidth, container.clientHeight);
+      renderer.setSize(restoreW, restoreH);
+      pipelineRef.current?.resize(restoreW, restoreH);
       pipelineRef.current?.resetAccumulation();
       setErrorMessage(null);
     };
@@ -1238,9 +1276,6 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
         onUpdateGameStateRef.current((prev) => ({ ...prev, activeAnimation: targetKey }));
       }
     };
-
-    let frameId = 0;
-    let disposed = false;
 
     const afterDraw = (cb: () => void) => {
       const gl = renderer.getContext() as WebGL2RenderingContext;
@@ -1304,7 +1339,10 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
       camRecoilYawRef.current = THREE.MathUtils.damp(camRecoilYawRef.current, 0, 10, delta);
 
       const keys = keysPressedRef.current;
-      const isCrouching = Boolean(keys['ControlLeft'] || keys['ControlRight']);
+      const pw = physicsWorldRef.current;
+      const wantsCrouch =
+        !mantleRef.current.active && Boolean(keys['ControlLeft'] || keys['ControlRight']);
+      const isCrouching = pw ? pw.setCrouching(wantsCrouch, pos) : wantsCrouch;
       const isCrouchedOrAiming = isAimingRef.current || isCrouching;
       if (keys['ArrowLeft']) yawRef.current += 2.4 * delta;
       if (keys['ArrowRight']) yawRef.current -= 2.4 * delta;
@@ -1458,11 +1496,15 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
           dz = (moveZ / len) * moveSpeed;
         }
 
-        const pw = physicsWorldRef.current;
         if (pw) {
-          const stepY = isJumpingRef.current || pos.y > 0.02 ? playerVelYRef.current * delta : -1.2 * delta;
+          const stepY = isJumpingRef.current
+            ? playerVelYRef.current * delta
+            : Math.min(playerVelYRef.current, -1.2) * delta;
           const moved = pw.movePlayer(pos, { x: dx, y: stepY, z: dz });
           pos.set(moved.x, moved.y, moved.z);
+          if (moved.ceilingHit && playerVelYRef.current > 0) {
+            playerVelYRef.current = 0;
+          }
           if (moved.grounded && playerVelYRef.current <= 0) {
             isJumpingRef.current = false;
             isGroundedRef.current = true;
@@ -2052,6 +2094,8 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
     let lastDiagPushMs = 0;
     let fpsFrameCounter = 0;
     let fpsLastSampleMs = performance.now();
+    const _prevPlayerPos = playerPosRef.current.clone();
+    const _playerVelocity = new THREE.Vector3();
 
     const tick = () => {
       if (disposed) return;
@@ -2088,7 +2132,20 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
         }
       } else if (modeRef.current === 'game') {
         controls.enabled = false;
+        _prevPlayerPos.copy(playerPosRef.current);
         updateGameTick(delta);
+        if (delta > 1e-4) {
+          const invDt = 1 / delta;
+          const vx = (playerPosRef.current.x - _prevPlayerPos.x) * invDt;
+          const vy = (playerPosRef.current.y - _prevPlayerPos.y) * invDt;
+          const vz = (playerPosRef.current.z - _prevPlayerPos.z) * invDt;
+          const blend = 1 - Math.exp(-14 * delta);
+          _playerVelocity.set(
+            THREE.MathUtils.lerp(_playerVelocity.x, vx, blend),
+            THREE.MathUtils.lerp(_playerVelocity.y, vy, blend),
+            THREE.MathUtils.lerp(_playerVelocity.z, vz, blend)
+          );
+        }
         if (mixerRef.current) {
           mixerRef.current.update(delta);
           applyWeaponAndGripRig(delta, true);
@@ -2097,7 +2154,7 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
 
       atmosphereRef.current?.update(elapsed, camera.position);
       if (modeRef.current === 'game') {
-        campRef.current?.update(elapsed, playerPosRef.current);
+        campRef.current?.update(elapsed, playerPosRef.current, _playerVelocity, delta);
       }
 
       const activeMuzzle =
@@ -2180,6 +2237,7 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
     return () => {
       disposed = true;
       physicsDisposed = true;
+      cancelAnimationFrame(initialResizeFrame);
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
       document.removeEventListener('pointerlockchange', handlePointerLockChange);
@@ -2284,12 +2342,17 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
       });
       arenaGroup.remove(child);
     }
+    if (gridHelperRef.current) {
+      gridHelperRef.current.visible = mode === 'studio';
+    }
+    arenaSolidMeshesRef.current = [];
     solidCollidersRef.current = [];
     gemsRef.current = [];
     cratesRef.current = [];
     dronesRef.current = [];
 
     playerPosRef.current.set(0, 0, 10);
+    physicsWorldRef.current?.setCrouching(false, playerPosRef.current);
     physicsWorldRef.current?.syncPlayerPosition(playerPosRef.current);
     playerVelYRef.current = 0;
     isJumpingRef.current = false;
@@ -2316,7 +2379,7 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
     pitchRef.current = -0.06;
 
     if (mode === 'game') {
-      // Multi-height Parkour Ledges, Walls & Sniper Towers
+      // Climbable weathered timber supply crate complexes integrated into the central compound
       const crateSpecs: Array<{ x: number; z: number; w: number; h: number; d: number; climbable: boolean }> = [
         { x: -6, z: 2, w: 2.8, h: 1.8, d: 2.8, climbable: true },
         { x: 6, z: 2, w: 2.8, h: 2.4, d: 2.8, climbable: true },
@@ -2326,43 +2389,21 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
         { x: 12, z: -8, w: 3.4, h: 2.8, d: 3.4, climbable: true },
       ];
 
-      const crateMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.6, metalness: 0.35 });
-      const ledgeTrimMat = new THREE.MeshStandardMaterial({
-        color: 0xf59e0b,
-        emissive: 0xd97706,
-        emissiveIntensity: 0.4,
-        roughness: 0.3,
-      });
+      crateSpecs.forEach((spec, idx) => {
+        const crateGroup = createCompoundSupplyCrate({
+          w: spec.w,
+          h: spec.h,
+          d: spec.d,
+          seed: 100 + idx * 37,
+        });
+        crateGroup.position.set(spec.x, 0, spec.z);
+        arenaGroup.add(crateGroup);
 
-      const climbableSpecs = crateSpecs.filter((s) => s.climbable);
-      const ledgeBatch =
-        climbableSpecs.length > 0
-          ? new THREE.BatchedMesh(
-              climbableSpecs.length,
-              climbableSpecs.length * 32,
-              climbableSpecs.length * 48,
-              ledgeTrimMat
-            )
-          : null;
-      const rimMatrix = new THREE.Matrix4();
-
-      for (const spec of crateSpecs) {
-        const crateGeo = new THREE.BoxGeometry(spec.w, spec.h, spec.d);
-        const crate = new THREE.Mesh(crateGeo, crateMat);
-        crate.position.set(spec.x, spec.h / 2, spec.z);
-        crate.castShadow = true;
-        crate.receiveShadow = true;
-        arenaGroup.add(crate);
-        solidCollidersRef.current.push(crate);
-
-        if (spec.climbable && ledgeBatch) {
-          const rimGeo = new THREE.BoxGeometry(spec.w + 0.06, 0.12, spec.d + 0.06);
-          const geoId = ledgeBatch.addGeometry(rimGeo);
-          const instId = ledgeBatch.addInstance(geoId);
-          rimMatrix.makeTranslation(spec.x, spec.h - 0.06, spec.z);
-          ledgeBatch.setMatrixAt(instId, rimMatrix);
-          rimGeo.dispose();
-        }
+        crateGroup.traverse((child) => {
+          if (child instanceof THREE.Mesh && child.userData.collisionExclude !== true) {
+            arenaSolidMeshesRef.current.push(child);
+          }
+        });
 
         cratesRef.current.push({
           minX: spec.x - spec.w / 2,
@@ -2372,16 +2413,7 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
           height: spec.h,
           climbable: spec.climbable,
         });
-      }
-
-      if (ledgeBatch) {
-        ledgeBatch.name = 'climbable-ledge-trims-batched';
-        ledgeBatch.computeBoundingBox();
-        ledgeBatch.computeBoundingSphere();
-        ledgeBatch.computeBoundsTree();
-        arenaGroup.add(ledgeBatch);
-        ledgeBatchedRef.current = ledgeBatch;
-      }
+      });
 
       refreshStaticColliders();
       physicsWorldRef.current?.syncPlayerPosition(playerPosRef.current);
@@ -2390,7 +2422,7 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
         bvhColliderCount:
           physicsWorldRef.current?.getColliderCount() ??
           cratesRef.current.length + campCollisionBoundsRef.current.length + 2,
-        batchedDrawCount: ledgeBatch ? 1 : 0,
+        batchedDrawCount: 0,
       });
 
       // Collectible Energy Gems atop ledges and around courtyard
@@ -2447,12 +2479,12 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
         });
       });
 
-      // The arena's gameplay objects use the same tagged low-poly blockout as camp props.
+      // Preserve full detailed crate geometry & world-meter PBR textures while building BVH trees.
       // Imported character and AK models live outside this group and are deliberately untouched.
       simplifyWorldObjects(arenaGroup, {
+        preserveGeometry: true,
         showBounds: showWorldBounds,
         buildBvh: true,
-        disposeSourceResources: true,
       });
 
       if (camera) {
@@ -2583,7 +2615,7 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
         setAkTemplate(obj);
       })
       .catch((err) => {
-        console.error('Failed to load AK47.fbx chunks:', err);
+        console.warn('Optional AK47.fbx chunks unavailable; using fallback viewmodel:', err);
       });
     return () => {
       cancelled = true;

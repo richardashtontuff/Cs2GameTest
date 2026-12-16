@@ -1,7 +1,80 @@
 import * as THREE from 'three';
 import { getMaterial, plainMaterials } from './MaterialLibrary';
+import { TILE_METRES } from './TextureLoader';
 import { createTreeGroup } from './Forest';
 import { createWaterSurfaceMaterial } from './WaterShader';
+
+/** Scale BoxGeometry / multi-face UVs in real world meters so planks, shingles, and stone never stretch. */
+export function applyBoxWorldUVs(
+  geo: THREE.BufferGeometry,
+  tileMetres: number,
+  scaleX = 1,
+  scaleY = 1,
+  scaleZ = 1
+): THREE.BufferGeometry {
+  const pos = geo.attributes.position as THREE.BufferAttribute | undefined;
+  const nor = geo.attributes.normal as THREE.BufferAttribute | undefined;
+  const uv = geo.attributes.uv as THREE.BufferAttribute | undefined;
+  if (!pos || !nor || !uv) return geo;
+  const inv = 1 / Math.max(tileMetres, 0.1);
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i) * scaleX;
+    const y = pos.getY(i) * scaleY;
+    const z = pos.getZ(i) * scaleZ;
+    const nx = Math.abs(nor.getX(i));
+    const ny = Math.abs(nor.getY(i));
+    const nz = Math.abs(nor.getZ(i));
+    if (ny >= nx && ny >= nz) {
+      uv.setXY(i, x * inv, z * inv);
+    } else if (nx >= nz) {
+      uv.setXY(i, z * inv, y * inv);
+    } else {
+      uv.setXY(i, x * inv, y * inv);
+    }
+  }
+  uv.needsUpdate = true;
+  geo.userData.uvScaled = true;
+  return geo;
+}
+
+/** Scale Cylinder/Cone UVs in real world meters using integer seam-matched circumference tiling. */
+export function applyCylinderWorldUVs(
+  geo: THREE.BufferGeometry,
+  radius: number,
+  height: number,
+  tileMetres: number
+): THREE.BufferGeometry {
+  const uv = geo.attributes.uv as THREE.BufferAttribute | undefined;
+  if (!uv) return geo;
+  const circ = Math.PI * 2 * Math.max(radius, 0.05);
+  const uRepeat = Math.max(1, Math.round(circ / tileMetres));
+  const vRepeat = Math.max(0.25, height / tileMetres);
+  for (let i = 0; i < uv.count; i++) {
+    uv.setXY(i, uv.getX(i) * uRepeat, uv.getY(i) * vRepeat);
+  }
+  uv.needsUpdate = true;
+  geo.userData.uvScaled = true;
+  return geo;
+}
+
+/** Scale Plane / Circle / Ring UVs in real world meters across width × height. */
+export function applyPlanarWorldUVs(
+  geo: THREE.BufferGeometry,
+  widthM: number,
+  heightM: number,
+  tileMetres: number
+): THREE.BufferGeometry {
+  const uv = geo.attributes.uv as THREE.BufferAttribute | undefined;
+  if (!uv) return geo;
+  const rx = Math.max(0.25, widthM / tileMetres);
+  const ry = Math.max(0.25, heightM / tileMetres);
+  for (let i = 0; i < uv.count; i++) {
+    uv.setXY(i, uv.getX(i) * rx, uv.getY(i) * ry);
+  }
+  uv.needsUpdate = true;
+  geo.userData.uvScaled = true;
+  return geo;
+}
 
 /**
  * World prop kit.
@@ -119,7 +192,10 @@ export function createBoulder(opts: { size: number; rng: () => number }): THREE.
     pos.setXYZ(i, _v.x, _v.y, _v.z);
   }
   geo.computeVertexNormals();
+  applyBoxWorldUVs(geo, TILE_METRES.rock_granite);
+  geo.userData.colliderShape = 'convexHull';
   const mesh = new THREE.Mesh(geo, getMaterial('rock_granite'));
+  mesh.name = 'rock-boulder';
   mesh.castShadow = true;
   mesh.receiveShadow = true;
   mesh.rotation.y = rng() * Math.PI * 2;
@@ -157,10 +233,13 @@ export function createLog(opts: { length: number; radius: number; rng: () => num
   const { length, radius } = opts;
   const g = new THREE.Group();
 
-  const body = new THREE.Mesh(
+  const bodyGeo = applyCylinderWorldUVs(
     new THREE.CylinderGeometry(radius, radius * (0.9 + opts.rng() * 0.12), length, 10, 1, true),
-    getMaterial('bark_pine')
+    radius,
+    length,
+    TILE_METRES.bark_pine
   );
+  const body = new THREE.Mesh(bodyGeo, getMaterial('bark_pine'));
   body.rotation.z = Math.PI / 2;
   body.castShadow = true;
   body.receiveShadow = true;
@@ -252,6 +331,12 @@ let _unitLogGeo: THREE.BufferGeometry | null = null;
 function getUnitLogGeometry(): THREE.BufferGeometry {
   if (_unitLogGeo) return _unitLogGeo;
   const side = new THREE.CylinderGeometry(1, 1, 1, 10, 1, true);
+  // Typical log stack log is ~5.5 m long × ~0.32 m radius: tile bark along log length cleanly
+  const sideUv = side.attributes.uv as THREE.BufferAttribute;
+  for (let i = 0; i < sideUv.count; i++) {
+    sideUv.setXY(i, sideUv.getX(i), sideUv.getY(i) * 2.75);
+  }
+  sideUv.needsUpdate = true;
   side.rotateZ(Math.PI / 2);
   const capA = new THREE.CircleGeometry(1, 16);
   capA.rotateY(Math.PI / 2);
@@ -264,6 +349,8 @@ function getUnitLogGeometry(): THREE.BufferGeometry {
     { geo: capA, mat: 1 },
     { geo: capB, mat: 1 },
   ]);
+  _unitLogGeo.userData.colliderShape = 'cylinder';
+  _unitLogGeo.userData.colliderAxis = 'x';
   return _unitLogGeo;
 }
 
@@ -321,9 +408,10 @@ export function createPlankBundle(opts: { count: number; rng: () => number }): T
   const g = new THREE.Group();
   const mat = getMaterial('wood_planks');
   const layers = Math.ceil(count / 5);
+  const plankGeo = applyBoxWorldUVs(new THREE.BoxGeometry(2.4, 0.09, 0.22), TILE_METRES.wood_planks);
   for (let l = 0; l < layers; l++) {
     for (let i = 0; i < 5; i++) {
-      const plank = new THREE.Mesh(new THREE.BoxGeometry(2.4, 0.09, 0.22), mat);
+      const plank = new THREE.Mesh(plankGeo, mat);
       plank.position.set(
         (rng() - 0.5) * 0.1,
         0.05 + l * 0.1,
@@ -335,6 +423,11 @@ export function createPlankBundle(opts: { count: number; rng: () => number }): T
       g.add(plank);
     }
   }
+  const totalH = Math.max(0.12, layers * 0.1);
+  g.userData.physicsEnvelope = {
+    center: [0, totalH * 0.5, 0],
+    halfExtents: [1.24, totalH * 0.5, 0.62],
+  };
   return g;
 }
 
@@ -345,7 +438,10 @@ export function createLoggingCrane(): THREE.Group {
   const dark = plainMaterials.darkMetal();
 
   // Cab
-  const cab = new THREE.Mesh(new THREE.BoxGeometry(2.4, 2.2, 3.4), getMaterial('truck_paint'));
+  const cab = new THREE.Mesh(
+    applyBoxWorldUVs(new THREE.BoxGeometry(2.4, 2.2, 3.4), TILE_METRES.truck_paint),
+    getMaterial('truck_paint')
+  );
   cab.position.set(0, 1.1, 0);
   cab.castShadow = true;
   cab.receiveShadow = true;
@@ -449,7 +545,7 @@ export function createPalisadeSegment(opts: {
   for (let i = 0; i < count; i++) {
     const h = height * (0.9 + rng() * 0.22);
     const post = new THREE.Mesh(
-      new THREE.CylinderGeometry(postR, postR * 1.06, h, 6, 1),
+      applyCylinderWorldUVs(new THREE.CylinderGeometry(postR, postR * 1.06, h, 8, 1), postR, h, TILE_METRES.bark_pine),
       getMaterial('bark_pine')
     );
     post.position.set((i - (count - 1) / 2) * step, h / 2, (rng() - 0.5) * 0.05);
@@ -458,18 +554,22 @@ export function createPalisadeSegment(opts: {
     post.receiveShadow = true;
     g.add(post);
 
-    // Pointed cap
+    // Pointed cap (decorative tip above post height)
     const cap = new THREE.Mesh(
-      new THREE.ConeGeometry(postR * 1.02, postR * 2.4, 6),
+      new THREE.ConeGeometry(postR * 1.02, postR * 2.4, 8),
       getMaterial('bark_pine')
     );
     cap.position.copy(post.position);
     cap.position.y = h + postR * 1.0;
+    cap.userData.collisionExclude = true;
     g.add(cap);
   }
 
   // Horizontal rail behind the posts
-  const rail = new THREE.Mesh(new THREE.BoxGeometry(length, 0.16, 0.16), getMaterial('wood_planks'));
+  const rail = new THREE.Mesh(
+    applyBoxWorldUVs(new THREE.BoxGeometry(length, 0.16, 0.16), TILE_METRES.wood_planks),
+    getMaterial('wood_planks')
+  );
   rail.position.set(0, height * 0.55, -postR * 1.1);
   rail.castShadow = true;
   g.add(rail);
@@ -492,7 +592,12 @@ export function createWatchtower(opts: { height?: number } = {}): PropResult {
 
   const legSpread = 2.5;
   const legTop = 1.15;
-  const legGeo = new THREE.CylinderGeometry(0.19, 0.24, H, 8);
+  const legGeo = applyCylinderWorldUVs(
+    new THREE.CylinderGeometry(0.19, 0.24, H, 10),
+    0.22,
+    H,
+    TILE_METRES.bark_pine
+  );
 
   // Splayed legs
   for (const sx of [-1, 1]) {
@@ -512,9 +617,10 @@ export function createWatchtower(opts: { height?: number } = {}): PropResult {
   for (const level of [0.32, 0.62]) {
     const y = H * level;
     const span = legSpread * 2;
+    const braceGeo = applyBoxWorldUVs(new THREE.BoxGeometry(span * 1.02, 0.13, 0.13), TILE_METRES.wood_planks);
     for (let face = 0; face < 4; face++) {
       const a = face * (Math.PI / 2);
-      const brace = new THREE.Mesh(new THREE.BoxGeometry(span * 1.02, 0.13, 0.13), wood);
+      const brace = new THREE.Mesh(braceGeo, wood);
       brace.position.set(Math.sin(a) * legSpread, y, Math.cos(a) * legSpread);
       brace.rotation.y = a;
       brace.rotation.z = (face % 2 ? 1 : -1) * 0.42;
@@ -525,7 +631,10 @@ export function createWatchtower(opts: { height?: number } = {}): PropResult {
 
   // Platform
   const deckY = H * 0.78;
-  const deck = new THREE.Mesh(new THREE.BoxGeometry(legSpread * 2 + 1.0, 0.24, legSpread * 2 + 1.0), wood);
+  const deck = new THREE.Mesh(
+    applyBoxWorldUVs(new THREE.BoxGeometry(legSpread * 2 + 1.0, 0.24, legSpread * 2 + 1.0), TILE_METRES.wood_planks),
+    wood
+  );
   deck.position.y = deckY;
   deck.castShadow = true;
   deck.receiveShadow = true;
@@ -534,9 +643,11 @@ export function createWatchtower(opts: { height?: number } = {}): PropResult {
   // Railing
   const railTop = deckY + 1.05;
   const railW = legSpread * 2 + 1.0;
+  const railGeo = applyBoxWorldUVs(new THREE.BoxGeometry(railW, 0.11, 0.11), TILE_METRES.wood_planks);
+  const balGeo = applyBoxWorldUVs(new THREE.BoxGeometry(0.07, 1.0, 0.07), TILE_METRES.wood_planks);
   for (let face = 0; face < 4; face++) {
     const a = face * (Math.PI / 2);
-    const rail = new THREE.Mesh(new THREE.BoxGeometry(railW, 0.11, 0.11), wood);
+    const rail = new THREE.Mesh(railGeo, wood);
     rail.position.set(Math.sin(a) * (railW / 2), railTop, Math.cos(a) * (railW / 2));
     rail.rotation.y = a;
     g.add(rail);
@@ -544,21 +655,23 @@ export function createWatchtower(opts: { height?: number } = {}): PropResult {
     // Balusters
     for (let i = 0; i < 7; i++) {
       const t = (i / 6 - 0.5) * railW;
-      const b = new THREE.Mesh(new THREE.BoxGeometry(0.07, 1.0, 0.07), wood);
+      const b = new THREE.Mesh(balGeo, wood);
       b.position.set(
         Math.sin(a) * (railW / 2) + Math.cos(a) * t,
         deckY + 0.6,
         Math.cos(a) * (railW / 2) - Math.sin(a) * t
       );
       b.rotation.y = a;
+      b.userData.collisionExclude = true;
       g.add(b);
     }
   }
 
   // Roof posts
+  const roofPostGeo = applyBoxWorldUVs(new THREE.BoxGeometry(0.12, 1.5, 0.12), TILE_METRES.wood_planks);
   for (const sx of [-1, 1]) {
     for (const sz of [-1, 1]) {
-      const p = new THREE.Mesh(new THREE.BoxGeometry(0.12, 1.5, 0.12), wood);
+      const p = new THREE.Mesh(roofPostGeo, wood);
       p.position.set(sx * (railW / 2 - 0.1), railTop + 0.7, sz * (railW / 2 - 0.1));
       g.add(p);
     }
@@ -566,7 +679,7 @@ export function createWatchtower(opts: { height?: number } = {}): PropResult {
 
   // Pyramidal shingle roof
   const roof = new THREE.Mesh(
-    new THREE.ConeGeometry(railW * 0.82, 1.35, 4),
+    applyCylinderWorldUVs(new THREE.ConeGeometry(railW * 0.82, 1.35, 4), railW * 0.55, 2.5, TILE_METRES.roof_shingle),
     shingle
   );
   roof.position.y = railTop + 1.85;
@@ -575,9 +688,10 @@ export function createWatchtower(opts: { height?: number } = {}): PropResult {
   g.add(roof);
 
   // Knee braces under the deck corners
+  const kneeGeo = applyBoxWorldUVs(new THREE.BoxGeometry(0.12, 1.1, 0.12), TILE_METRES.wood_planks);
   for (const sx of [-1, 1]) {
     for (const sz of [-1, 1]) {
-      const brace = new THREE.Mesh(new THREE.BoxGeometry(0.12, 1.1, 0.12), wood);
+      const brace = new THREE.Mesh(kneeGeo, wood);
       brace.position.set(sx * (legTop + 0.55), deckY - 0.55, sz * (legTop + 0.55));
       brace.rotation.z = -sx * 0.7;
       brace.rotation.x = sz * 0.7;
@@ -590,10 +704,12 @@ export function createWatchtower(opts: { height?: number } = {}): PropResult {
   const coil = new THREE.Mesh(new THREE.TorusGeometry(0.22, 0.05, 6, 14), plainMaterials.rope());
   coil.position.set(railW * 0.3, deckY + 0.16, railW * 0.28);
   coil.rotation.x = Math.PI / 2;
+  coil.userData.collisionExclude = true;
   g.add(coil);
   const bucket = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.11, 0.26, 10), plainMaterials.rustyMetal());
   bucket.position.set(-railW * 0.32, deckY + 0.25, -railW * 0.26);
   bucket.castShadow = true;
+  bucket.userData.collisionExclude = true;
   g.add(bucket);
 
   // Ladder
@@ -651,16 +767,19 @@ export function createCabin(opts: {
     [wallThickness, h, d, w / 2, h / 2, 0],
   ];
   for (const [bw, bh, bd, x, y, z] of walls) {
-    const wall = new THREE.Mesh(new THREE.BoxGeometry(bw, bh, bd), wood);
+    const wall = new THREE.Mesh(applyBoxWorldUVs(new THREE.BoxGeometry(bw, bh, bd), TILE_METRES.wood_planks), wood);
     wall.position.set(x, y, z);
     wall.castShadow = true;
     wall.receiveShadow = true;
     g.add(wall);
   }
 
-  // Gable ends (triangular prisms approximated with a rotated box)
+  // Gable ends
   for (const sz of [-1, 1]) {
-    const gable = new THREE.Mesh(new THREE.ConeGeometry(w * 0.72, 1.5, 3), wood);
+    const gable = new THREE.Mesh(
+      applyCylinderWorldUVs(new THREE.ConeGeometry(w * 0.72, 1.5, 3), w * 0.36, 1.5, TILE_METRES.wood_planks),
+      wood
+    );
     gable.position.set(0, h + 0.75, (sz * d) / 2);
     gable.rotation.y = Math.PI / 2;
     gable.castShadow = true;
@@ -670,7 +789,10 @@ export function createCabin(opts: {
   // Roof: two pitched slabs
   const roofPitch = 0.42;
   for (const sz of [-1, 1]) {
-    const slab = new THREE.Mesh(new THREE.BoxGeometry(w + 1.0, 0.12, d * 0.62), shingle);
+    const slab = new THREE.Mesh(
+      applyBoxWorldUVs(new THREE.BoxGeometry(w + 1.0, 0.12, d * 0.62), TILE_METRES.roof_shingle),
+      shingle
+    );
     slab.position.set(0, h + 0.95, (sz * d) / 4.2);
     slab.rotation.x = sz * roofPitch;
     slab.castShadow = true;
@@ -680,10 +802,14 @@ export function createCabin(opts: {
 
   // Rusted corrugated sheets pegged onto one roof pitch
   for (let i = 0; i < 3; i++) {
-    const sheet = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.05, 1.9), metal);
+    const sheet = new THREE.Mesh(
+      applyBoxWorldUVs(new THREE.BoxGeometry(1.5, 0.05, 1.9), TILE_METRES.corrugated_metal),
+      metal
+    );
     sheet.position.set(-w * 0.28 + i * 1.45, h + 1.16, -d * 0.22);
     sheet.rotation.x = -roofPitch;
     sheet.rotation.z = (i - 1) * 0.02;
+    sheet.userData.collisionExclude = true;
     g.add(sheet);
   }
 
@@ -691,6 +817,7 @@ export function createCabin(opts: {
   const dark = new THREE.MeshStandardMaterial({ color: 0x120e0a, roughness: 1 });
   const door = new THREE.Mesh(new THREE.BoxGeometry(0.95, 2.0, 0.06), dark);
   door.position.set(0, 1.0, d / 2 + 0.02);
+  door.userData.collisionExclude = true;
   g.add(door);
 
   // One window is lit from inside — the warm rectangle in the reference stills.
@@ -700,44 +827,48 @@ export function createCabin(opts: {
   for (const [x, y, lit] of [[-w * 0.3, 1.75, false], [w * 0.3, 1.75, true]] as const) {
     const win = new THREE.Mesh(new THREE.BoxGeometry(0.85, 0.8, 0.06), lit ? litGlass : dark);
     win.position.set(x, y, d / 2 + 0.02);
+    win.userData.collisionExclude = true;
     g.add(win);
-    const frame = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.9, 0.04), wood);
+    const frame = new THREE.Mesh(applyBoxWorldUVs(new THREE.BoxGeometry(0.95, 0.9, 0.04), TILE_METRES.wood_planks), wood);
     frame.position.set(x, y, d / 2 + 0.01);
+    frame.userData.collisionExclude = true;
     g.add(frame);
     // Mullions: cross bars dividing the pane
     const mullV = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.8, 0.03), wood);
     mullV.position.set(x, y, d / 2 + 0.055);
+    mullV.userData.collisionExclude = true;
     g.add(mullV);
     const mullH = new THREE.Mesh(new THREE.BoxGeometry(0.85, 0.05, 0.03), wood);
     mullH.position.set(x, y, d / 2 + 0.055);
+    mullH.userData.collisionExclude = true;
     g.add(mullH);
     // Sill
     const sill = new THREE.Mesh(new THREE.BoxGeometry(1.0, 0.07, 0.14), wood);
     sill.position.set(x, y - 0.48, d / 2 + 0.05);
+    sill.userData.collisionExclude = true;
     g.add(sill);
   }
 
-  // Door handle + step
+  // Door handle + porch steps
   const handle = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.04, 0.05), plainMaterials.darkMetal());
   handle.position.set(0.32, 1.05, d / 2 + 0.07);
+  handle.userData.collisionExclude = true;
   g.add(handle);
-  const step = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.12, 0.4), wood);
-  step.position.set(0, 0.06, d / 2 + 0.22);
-  step.castShadow = true;
-  g.add(step);
 
   // Corner boards hiding the wall joints
+  const cornerBoardGeo = applyBoxWorldUVs(new THREE.BoxGeometry(0.18, h, 0.18), TILE_METRES.wood_planks);
   for (const sx of [-1, 1]) {
-    const board = new THREE.Mesh(new THREE.BoxGeometry(0.18, h, 0.18), wood);
+    const board = new THREE.Mesh(cornerBoardGeo, wood);
     board.position.set(sx * (w / 2 - 0.02), h / 2, d / 2 - 0.02);
     board.castShadow = true;
+    board.userData.collisionExclude = true;
     g.add(board);
   }
 
-  // Stone foundation strip
+  // Textured granite stone foundation strip
   const found = new THREE.Mesh(
-    new THREE.BoxGeometry(w + 0.1, 0.22, d + 0.1),
-    new THREE.MeshStandardMaterial({ color: 0x6e6a60, roughness: 1 })
+    applyBoxWorldUVs(new THREE.BoxGeometry(w + 0.1, 0.22, d + 0.1), TILE_METRES.rock_granite),
+    getMaterial('rock_granite')
   );
   found.position.y = 0.11;
   found.receiveShadow = true;
@@ -751,29 +882,48 @@ export function createCabin(opts: {
 
   // Porch
   const porchDepth = 1.9;
-  const porch = new THREE.Mesh(new THREE.BoxGeometry(w * 0.9, 0.14, porchDepth), wood);
+  const porch = new THREE.Mesh(
+    applyBoxWorldUVs(new THREE.BoxGeometry(w * 0.9, 0.14, porchDepth), TILE_METRES.wood_planks),
+    wood
+  );
   porch.position.set(0, 0.42, d / 2 + porchDepth / 2);
   porch.receiveShadow = true;
   porch.castShadow = true;
   g.add(porch);
 
+  // Accessible two-tier front stair leading onto the porch
+  const step = new THREE.Mesh(
+    applyBoxWorldUVs(new THREE.BoxGeometry(1.4, 0.2, 0.45), TILE_METRES.wood_planks),
+    wood
+  );
+  step.position.set(0, 0.1, d / 2 + porchDepth + 0.22);
+  step.castShadow = true;
+  step.receiveShadow = true;
+  g.add(step);
+
   // Porch posts + roof
+  const porchPostGeo = applyCylinderWorldUVs(new THREE.CylinderGeometry(0.075, 0.085, 2.3, 8), 0.08, 2.3, TILE_METRES.bark_pine);
   for (const sx of [-1, 1]) {
-    const post = new THREE.Mesh(new THREE.CylinderGeometry(0.075, 0.085, 2.3, 7), bark);
+    const post = new THREE.Mesh(porchPostGeo, bark);
     post.position.set(sx * (w * 0.42), 1.55, d / 2 + porchDepth - 0.15);
     post.castShadow = true;
     g.add(post);
   }
-  const porchRoof = new THREE.Mesh(new THREE.BoxGeometry(w * 0.95, 0.1, porchDepth + 0.4), shingle);
+  const porchRoof = new THREE.Mesh(
+    applyBoxWorldUVs(new THREE.BoxGeometry(w * 0.95, 0.1, porchDepth + 0.4), TILE_METRES.roof_shingle),
+    shingle
+  );
   porchRoof.position.set(0, 2.72, d / 2 + porchDepth / 2);
   porchRoof.rotation.x = 0.1;
   porchRoof.castShadow = true;
   g.add(porchRoof);
 
-  // Railing
+  // Railing balusters
+  const porchBalGeo = applyBoxWorldUVs(new THREE.BoxGeometry(0.06, 0.8, 0.06), TILE_METRES.wood_planks);
   for (let i = 0; i < 6; i++) {
-    const bal = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.8, 0.06), wood);
+    const bal = new THREE.Mesh(porchBalGeo, wood);
     bal.position.set(-w * 0.42 + (i / 5) * w * 0.28, 0.92, d / 2 + porchDepth);
+    bal.userData.collisionExclude = true;
     g.add(bal);
   }
 
@@ -783,6 +933,7 @@ export function createCabin(opts: {
     plainMaterials.lanternGlow()
   );
   lanternBody.position.set(-w * 0.3, 2.35, d / 2 + 0.12);
+  lanternBody.userData.collisionExclude = true;
   g.add(lanternBody);
 
   const lantern = new THREE.PointLight(0xffb861, 2.6, 9, 1.8);
@@ -791,7 +942,10 @@ export function createCabin(opts: {
   g.add(lantern);
 
   // Chimney
-  const chimney = new THREE.Mesh(new THREE.BoxGeometry(0.55, 1.6, 0.55), getMaterial('corrugated_metal'));
+  const chimney = new THREE.Mesh(
+    applyBoxWorldUVs(new THREE.BoxGeometry(0.55, 1.6, 0.55), TILE_METRES.corrugated_metal),
+    getMaterial('corrugated_metal')
+  );
   chimney.position.set(w * 0.3, h + 1.5, -d * 0.2);
   chimney.castShadow = true;
   g.add(chimney);
@@ -799,6 +953,7 @@ export function createCabin(opts: {
   // Ruin variant: strip the roof sheets, add broken wall gaps
   if (opts.ruin) {
     porchRoof.visible = false;
+    porchRoof.userData.collisionExclude = true;
   }
 
   return {
@@ -816,20 +971,21 @@ export function createShed(opts: { width?: number; depth?: number; height?: numb
   const metal = getMaterial('corrugated_metal');
   const wood = getMaterial('wood_planks');
 
-  const body = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), metal);
+  const body = new THREE.Mesh(applyBoxWorldUVs(new THREE.BoxGeometry(w, h, d), TILE_METRES.corrugated_metal), metal);
   body.position.y = h / 2;
   body.castShadow = true;
   body.receiveShadow = true;
   g.add(body);
 
-  const roof = new THREE.Mesh(new THREE.BoxGeometry(w + 0.25, 0.09, d + 0.25), metal);
+  const roof = new THREE.Mesh(applyBoxWorldUVs(new THREE.BoxGeometry(w + 0.25, 0.09, d + 0.25), TILE_METRES.corrugated_metal), metal);
   roof.position.y = h + 0.03;
   roof.rotation.z = 0.03;
   roof.castShadow = true;
   g.add(roof);
 
-  const door = new THREE.Mesh(new THREE.BoxGeometry(w * 0.5, h * 0.82, 0.05), wood);
+  const door = new THREE.Mesh(applyBoxWorldUVs(new THREE.BoxGeometry(w * 0.5, h * 0.82, 0.05), TILE_METRES.wood_planks), wood);
   door.position.set(0, h * 0.41, d / 2 + 0.03);
+  door.userData.collisionExclude = true;
   g.add(door);
 
   // Door frame + hinges + padlock hasp
@@ -837,20 +993,24 @@ export function createShed(opts: { width?: number; depth?: number; height?: numb
   for (const sx of [-1, 1]) {
     const jamb = new THREE.Mesh(new THREE.BoxGeometry(0.09, h * 0.86, 0.07), frameMat);
     jamb.position.set(sx * (w * 0.26), h * 0.43, d / 2 + 0.03);
+    jamb.userData.collisionExclude = true;
     g.add(jamb);
   }
   for (const hy of [h * 0.62, h * 0.24]) {
     const hinge = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.05, 0.03), frameMat);
     hinge.position.set(-w * 0.22, hy, d / 2 + 0.07);
+    hinge.userData.collisionExclude = true;
     g.add(hinge);
   }
   const hasp = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.16, 0.03), frameMat);
   hasp.position.set(w * 0.2, h * 0.45, d / 2 + 0.07);
+  hasp.userData.collisionExclude = true;
   g.add(hasp);
 
   // Ridge cap along the roof
-  const ridge = new THREE.Mesh(new THREE.BoxGeometry(w + 0.3, 0.07, 0.22), metal);
+  const ridge = new THREE.Mesh(applyBoxWorldUVs(new THREE.BoxGeometry(w + 0.3, 0.07, 0.22), TILE_METRES.corrugated_metal), metal);
   ridge.position.y = h + 0.08;
+  ridge.userData.collisionExclude = true;
   g.add(ridge);
 
   // Rust streaks running down from the roofline
@@ -885,6 +1045,11 @@ export function createSandbagBarricade(opts: {
   const g = new THREE.Group();
   const bagMat = getMaterial('sandbag_burlap');
   const bagGeo = new THREE.SphereGeometry(0.26, 8, 6);
+  const bagUv = bagGeo.attributes.uv as THREE.BufferAttribute;
+  for (let i = 0; i < bagUv.count; i++) {
+    bagUv.setXY(i, bagUv.getX(i) * 1.4, bagUv.getY(i) * 1.4);
+  }
+  bagUv.needsUpdate = true;
 
   const bagW = 0.52;
   const perCourse = Math.max(1, Math.floor(length / bagW));
@@ -922,8 +1087,9 @@ export function createSandbagBarricade(opts: {
 
   if (opts.wire) {
     const postMat = getMaterial('bark_pine');
+    const postGeo = applyCylinderWorldUVs(new THREE.CylinderGeometry(0.05, 0.06, 1.1, 6), 0.055, 1.1, TILE_METRES.bark_pine);
     for (let i = 0; i <= 2; i++) {
-      const post = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.06, 1.1, 6), postMat);
+      const post = new THREE.Mesh(postGeo, postMat);
       post.position.set((i - 1) * (length / 2.4), 0.75, 0.18);
       post.rotation.z = (rng() - 0.5) * 0.12;
       g.add(post);
@@ -941,6 +1107,12 @@ export function createSandbagBarricade(opts: {
       g.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), wireMat));
     }
   }
+
+  // Smooth tight envelope collider for Rapier (prevents bumpy 100-sphere snags while keeping visual mesh BVH raycastable)
+  g.userData.physicsEnvelope = {
+    center: [0, 0.37, 0],
+    halfExtents: [length * 0.5 + 0.15, 0.37, 0.34],
+  };
 
   return {
     root: g,
@@ -973,13 +1145,13 @@ export function createTruck(opts: { variant?: 'flatbed' | 'wreck'; rng: () => nu
   const chassisY = 0.78;
 
   // Cab
-  const cab = new THREE.Mesh(new THREE.BoxGeometry(2.1, 1.5, 2.0), paint);
+  const cab = new THREE.Mesh(applyBoxWorldUVs(new THREE.BoxGeometry(2.1, 1.5, 2.0), TILE_METRES.truck_paint), paint);
   cab.position.set(0, chassisY + 0.82, 1.5);
   cab.castShadow = true;
   cab.receiveShadow = true;
   g.add(cab);
 
-  const hood = new THREE.Mesh(new THREE.BoxGeometry(2.0, 0.85, 1.3), paint);
+  const hood = new THREE.Mesh(applyBoxWorldUVs(new THREE.BoxGeometry(2.0, 0.85, 1.3), TILE_METRES.truck_paint), paint);
   hood.position.set(0, chassisY + 0.45, 2.85);
   hood.castShadow = true;
   g.add(hood);
@@ -988,11 +1160,13 @@ export function createTruck(opts: { variant?: 'flatbed' | 'wreck'; rng: () => nu
   const screen = new THREE.Mesh(new THREE.BoxGeometry(1.75, 0.62, 0.06), glass);
   screen.position.set(0, chassisY + 1.24, 2.5);
   screen.rotation.x = -0.16;
+  screen.userData.collisionExclude = true;
   g.add(screen);
 
   // Grille + bumper
   const grille = new THREE.Mesh(new THREE.BoxGeometry(1.7, 0.5, 0.1), dark);
   grille.position.set(0, chassisY + 0.42, 3.52);
+  grille.userData.collisionExclude = true;
   g.add(grille);
   const bumper = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.18, 0.16), dark);
   bumper.position.set(0, chassisY + 0.06, 3.56);
@@ -1000,20 +1174,21 @@ export function createTruck(opts: { variant?: 'flatbed' | 'wreck'; rng: () => nu
 
   // Bed
   const bedLength = wreck ? 3.4 : 3.9;
-  const bed = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.22, bedLength), paint);
+  const bed = new THREE.Mesh(applyBoxWorldUVs(new THREE.BoxGeometry(2.2, 0.22, bedLength), TILE_METRES.truck_paint), paint);
   bed.position.set(0, chassisY + 0.42, -1.6);
   bed.castShadow = true;
   bed.receiveShadow = true;
   g.add(bed);
 
   // Bed side walls
+  const bedSideGeo = applyBoxWorldUVs(new THREE.BoxGeometry(0.09, 0.55, bedLength), TILE_METRES.truck_paint);
   for (const sx of [-1, 1]) {
-    const side = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.55, bedLength), paint);
+    const side = new THREE.Mesh(bedSideGeo, paint);
     side.position.set(sx * 1.06, chassisY + 0.7, -1.6);
     side.castShadow = true;
     g.add(side);
   }
-  const tail = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.55, 0.09), paint);
+  const tail = new THREE.Mesh(applyBoxWorldUVs(new THREE.BoxGeometry(2.2, 0.55, 0.09), TILE_METRES.truck_paint), paint);
   tail.position.set(0, chassisY + 0.7, -1.6 - bedLength / 2);
   g.add(tail);
 
@@ -1037,6 +1212,7 @@ export function createTruck(opts: { variant?: 'flatbed' | 'wreck'; rng: () => nu
     const hub = new THREE.Mesh(hubGeo, dark);
     hub.rotation.z = Math.PI / 2;
     hub.position.set(x, 0.46, z);
+    hub.userData.collisionExclude = true;
     g.add(hub);
   }
 
@@ -1045,9 +1221,11 @@ export function createTruck(opts: { variant?: 'flatbed' | 'wreck'; rng: () => nu
     const stalk = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 0.5, 5), dark);
     stalk.position.set(sx * 1.12, chassisY + 1.35, 2.35);
     stalk.rotation.z = sx * 0.5;
+    stalk.userData.collisionExclude = true;
     g.add(stalk);
     const mirror = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.3, 0.18), dark);
     mirror.position.set(sx * 1.22, chassisY + 1.5, 2.35);
+    mirror.userData.collisionExclude = true;
     g.add(mirror);
   }
 
@@ -1066,6 +1244,7 @@ export function createTruck(opts: { variant?: 'flatbed' | 'wreck'; rng: () => nu
   // Spare wheel on the bed side
   const spare = new THREE.Mesh(wheelGeo, wheelMat);
   spare.position.set(1.08, chassisY + 0.75, -2.6);
+  spare.userData.collisionExclude = true;
   g.add(spare);
 
   // Headlights (pale lenses; wrecks have one smashed)
@@ -1077,6 +1256,7 @@ export function createTruck(opts: { variant?: 'flatbed' | 'wreck'; rng: () => nu
     const lens = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.11, 0.05, 10), lensMat);
     lens.rotation.x = Math.PI / 2;
     lens.position.set(sx * 0.72, chassisY + 0.5, 3.53);
+    lens.userData.collisionExclude = true;
     g.add(lens);
   }
 
@@ -1104,21 +1284,28 @@ export function createTruck(opts: { variant?: 'flatbed' | 'wreck'; rng: () => nu
 export function createPallet(opts: { rng: () => number }): THREE.Group {
   const g = new THREE.Group();
   const wood = getMaterial('wood_planks');
+  const slatGeo = applyBoxWorldUVs(new THREE.BoxGeometry(1.15, 0.05, 0.16), TILE_METRES.wood_planks);
+  const bearerGeo = applyBoxWorldUVs(new THREE.BoxGeometry(1.15, 0.14, 0.12), TILE_METRES.wood_planks);
   for (let i = 0; i < 5; i++) {
-    const slat = new THREE.Mesh(new THREE.BoxGeometry(1.15, 0.05, 0.16), wood);
+    const slat = new THREE.Mesh(slatGeo, wood);
     slat.position.set(0, 0.16, (i - 2) * 0.22);
     slat.castShadow = true;
     g.add(slat);
   }
   for (const sx of [-1, 0, 1]) {
-    const bearer = new THREE.Mesh(new THREE.BoxGeometry(1.15, 0.14, 0.12), wood);
+    const bearer = new THREE.Mesh(bearerGeo, wood);
     bearer.position.set(0, 0.07, sx * 0.42);
     g.add(bearer);
   }
 
+  let hasCrate = false;
   // Half the pallets carry a crate — stacked supply staging
   if (opts.rng() > 0.5) {
-    const crate = new THREE.Mesh(new THREE.BoxGeometry(0.85, 0.55, 0.7), wood);
+    hasCrate = true;
+    const crate = new THREE.Mesh(
+      applyBoxWorldUVs(new THREE.BoxGeometry(0.85, 0.55, 0.7), TILE_METRES.wood_planks),
+      wood
+    );
     crate.position.set((opts.rng() - 0.5) * 0.1, 0.46, (opts.rng() - 0.5) * 0.08);
     crate.rotation.y = (opts.rng() - 0.5) * 0.15;
     crate.castShadow = true;
@@ -1128,7 +1315,14 @@ export function createPallet(opts: { rng: () => number }): THREE.Group {
     stencil.position.copy(crate.position);
     stencil.position.z += 0.36;
     stencil.position.y -= 0.02;
+    stencil.userData.collisionExclude = true;
     g.add(stencil);
+  }
+  if (!hasCrate) {
+    g.userData.physicsEnvelope = {
+      center: [0, 0.095, 0],
+      halfExtents: [0.58, 0.095, 0.52],
+    };
   }
   return g;
 }
@@ -1139,7 +1333,7 @@ export function createTarpedCrate(opts: { size: number; rng: () => number }): TH
   const g = new THREE.Group();
 
   const crate = new THREE.Mesh(
-    new THREE.BoxGeometry(size, size * 0.8, size * 0.9),
+    applyBoxWorldUVs(new THREE.BoxGeometry(size, size * 0.8, size * 0.9), TILE_METRES.wood_planks),
     getMaterial('wood_planks')
   );
   crate.position.y = (size * 0.8) / 2;
@@ -1150,32 +1344,31 @@ export function createTarpedCrate(opts: { size: number; rng: () => number }): TH
   // Corner battens + top/bottom rails: what makes a crate read as a crate
   const battenMat = getMaterial('wood_planks');
   const bw = size * 0.09;
+  const battenGeo = applyBoxWorldUVs(new THREE.BoxGeometry(bw, size * 0.8, bw), TILE_METRES.wood_planks);
   for (const sx of [-1, 1]) {
     for (const sz of [-1, 1]) {
-      const batten = new THREE.Mesh(new THREE.BoxGeometry(bw, size * 0.8, bw), battenMat);
+      const batten = new THREE.Mesh(battenGeo, battenMat);
       batten.position.set(sx * (size / 2 - bw / 2), (size * 0.8) / 2, sz * (size * 0.45 - bw / 2));
       batten.castShadow = true;
+      batten.userData.collisionExclude = true;
       g.add(batten);
     }
   }
+  const railGeo = applyBoxWorldUVs(new THREE.BoxGeometry(size + 0.02, bw, size * 0.9 + 0.02), TILE_METRES.wood_planks);
   for (const ry of [size * 0.06, size * 0.74]) {
-    const rail = new THREE.Mesh(new THREE.BoxGeometry(size + 0.02, bw, size * 0.9 + 0.02), battenMat);
+    const rail = new THREE.Mesh(railGeo, battenMat);
     rail.position.y = ry;
+    rail.userData.collisionExclude = true;
     g.add(rail);
   }
 
   // Stencilled supply marking on the front face
   const stencil = createStencil(rng() > 0.5 ? 'SUPPLY' : 'AMMO 7.62', size * 0.62);
   stencil.position.set(0, size * 0.42, size * 0.45 + 0.012);
+  stencil.userData.collisionExclude = true;
   g.add(stencil);
 
   // Tarp: draped over the top of the crate.
-  //
-  // The authored canvas_tarp is a single panel (stitched hem + grommets around the border)
-  // rather than a tiling fabric, so it is applied as one sheet draped over the lid — a
-  // narrow box would put that border on a 0.34 m rail and repeat it absurdly. A
-  // subdivided plane sagging under its own weight reads far better and uses the artwork
-  // the way it was drawn.
   const panelGeo = new THREE.PlaneGeometry(size * 1.12, size * 1.02, 6, 6);
   {
     const pos = panelGeo.attributes.position as THREE.BufferAttribute;
@@ -1183,7 +1376,6 @@ export function createTarpedCrate(opts: { size: number; rng: () => number }): TH
     for (let i = 0; i < pos.count; i++) {
       const px = pos.getX(i) / (size * 1.12);
       const py = pos.getY(i) / (size * 1.02);
-      // Sag toward the middle, with a couple of diagonal folds
       const sag = -0.055 * size * (1 - px * px) * (1 - py * py);
       const fold = 0.012 * size * Math.sin(px * foldFreq * Math.PI) * Math.cos(py * foldFreq * 0.8 * Math.PI);
       pos.setZ(i, sag + fold);
@@ -1197,9 +1389,9 @@ export function createTarpedCrate(opts: { size: number; rng: () => number }): TH
   tarp.rotation.z = (rng() - 0.5) * 0.06;
   tarp.castShadow = true;
   tarp.receiveShadow = true;
+  tarp.userData.collisionExclude = true;
   g.add(tarp);
 
-  // A short skirt hanging over one edge, using the same panel so the hem lines up
   const skirt = new THREE.Mesh(
     new THREE.PlaneGeometry(size * 1.12, size * 0.42),
     getMaterial('canvas_tarp')
@@ -1208,6 +1400,7 @@ export function createTarpedCrate(opts: { size: number; rng: () => number }): TH
   skirt.rotation.x = 0.16;
   skirt.rotation.z = (rng() - 0.5) * 0.05;
   skirt.castShadow = true;
+  skirt.userData.collisionExclude = true;
   g.add(skirt);
 
   // Rope tie
@@ -1217,6 +1410,7 @@ export function createTarpedCrate(opts: { size: number; rng: () => number }): TH
   );
   rope.position.y = size * 0.52;
   rope.rotation.x = Math.PI / 2;
+  rope.userData.collisionExclude = true;
   g.add(rope);
 
   return g;
@@ -1226,7 +1420,7 @@ export function createTarpedCrate(opts: { size: number; rng: () => number }): TH
 export function createBarrel(): THREE.Group {
   const g = new THREE.Group();
   const body = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.29, 0.29, 0.86, 12),
+    applyCylinderWorldUVs(new THREE.CylinderGeometry(0.29, 0.29, 0.86, 14), 0.29, 0.86, TILE_METRES.corrugated_metal),
     getMaterial('corrugated_metal')
   );
   body.position.y = 0.43;
@@ -1238,6 +1432,7 @@ export function createBarrel(): THREE.Group {
     const ring = new THREE.Mesh(new THREE.TorusGeometry(0.3, 0.022, 5, 14), plainMaterials.rustyMetal());
     ring.position.y = y;
     ring.rotation.x = Math.PI / 2;
+    ring.userData.collisionExclude = true;
     g.add(ring);
   }
 
@@ -1245,26 +1440,25 @@ export function createBarrel(): THREE.Group {
   const lid = new THREE.Mesh(new THREE.CylinderGeometry(0.27, 0.29, 0.05, 12), plainMaterials.rustyMetal());
   lid.position.y = 0.885;
   lid.castShadow = true;
+  lid.userData.collisionExclude = true;
   g.add(lid);
   const bung = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.035, 0.03, 8), plainMaterials.darkMetal());
   bung.position.set(0.12, 0.915, 0.05);
+  bung.userData.collisionExclude = true;
   g.add(bung);
 
   return g;
 }
 
-let _concreteMat: THREE.MeshStandardMaterial | null = null;
-function getConcreteMaterial(): THREE.MeshStandardMaterial {
-  if (!_concreteMat) _concreteMat = new THREE.MeshStandardMaterial({ color: 0x8d8b84, roughness: 0.9, metalness: 0.02 });
-  return _concreteMat;
-}
-
-/** Concrete jersey barrier. */
+/** Concrete jersey barrier using weathered granite-aggregate PBR texture. */
 export function createJerseyBarrier(): THREE.Group {
   const g = new THREE.Group();
-  const concrete = getConcreteMaterial();
-  const m = new THREE.Mesh(new THREE.BoxGeometry(2.0, 0.85, 0.55), concrete);
-  m.position.y = 0.42;
+  const concrete = getMaterial('rock_granite');
+  const m = new THREE.Mesh(
+    applyBoxWorldUVs(new THREE.BoxGeometry(2.0, 0.85, 0.55), TILE_METRES.rock_granite),
+    concrete
+  );
+  m.position.y = 0.425;
   m.castShadow = true;
   m.receiveShadow = true;
   g.add(m);
@@ -1274,6 +1468,7 @@ export function createJerseyBarrier(): THREE.Group {
   for (const sx of [-0.55, 0.55]) {
     const slot = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.07, 0.1), darkMat);
     slot.position.set(sx, 0.72, 0.24);
+    slot.userData.collisionExclude = true;
     g.add(slot);
   }
   const rebarMat = plainMaterials.rustyMetal();
@@ -1281,6 +1476,7 @@ export function createJerseyBarrier(): THREE.Group {
     const stub = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.14, 5), rebarMat);
     stub.position.set(sx, 0.88, 0.05);
     stub.rotation.z = (sx > 0 ? 1 : -1) * 0.25;
+    stub.userData.collisionExclude = true;
     g.add(stub);
   }
   return g;
@@ -1296,7 +1492,10 @@ export function createFallenLog(opts: { length: number; radius: number; rng: () 
   g.add(log);
 
   // Uprooted root plate
-  const root = new THREE.Mesh(new THREE.CylinderGeometry(radius * 3.2, radius * 2.4, 0.18, 9), getMaterial('bark_pine'));
+  const root = new THREE.Mesh(
+    applyCylinderWorldUVs(new THREE.CylinderGeometry(radius * 3.2, radius * 2.4, 0.18, 9), radius * 2.8, 0.18, TILE_METRES.bark_pine),
+    getMaterial('bark_pine')
+  );
   root.rotation.z = Math.PI / 2;
   root.position.set(-length / 2, radius * 1.6, 0);
   root.castShadow = true;
@@ -1311,11 +1510,7 @@ export function createFallenLog(opts: { length: number; radius: number; rng: () 
 
 /**
  * Scattered ground debris — offcut boards, bark chunks and rocks.
- *
- * The reference stills are full of this: the log yard in particular has broken boards,
- * bark slabs and splintered offcuts everywhere. Uniform ground reads as unfinished; a
- * scatter of small irregular forms at varying angles is what makes a yard look worked in.
- * Everything is merged into one geometry to keep the draw call count sane.
+ * Excluded from physics colliders so tiny wood chips never snag footsteps.
  */
 export function createDebrisScatter(opts: {
   count: number;
@@ -1325,9 +1520,11 @@ export function createDebrisScatter(opts: {
 }): THREE.Group {
   const { count, radius, center, rng } = opts;
   const g = new THREE.Group();
+  g.name = 'debris-scatter';
+  g.userData.collisionExclude = true;
 
-  const boardGeo = new THREE.BoxGeometry(1, 0.045, 0.16);
-  const chunkGeo = new THREE.DodecahedronGeometry(0.16, 0);
+  const boardGeo = applyBoxWorldUVs(new THREE.BoxGeometry(1, 0.045, 0.16), TILE_METRES.wood_planks);
+  const chunkGeo = applyBoxWorldUVs(new THREE.DodecahedronGeometry(0.16, 0), TILE_METRES.bark_pine);
   const plankMat = getMaterial('wood_planks');
   const barkMat = getMaterial('bark_pine');
 
@@ -1365,9 +1562,6 @@ export function createDebrisScatter(opts: {
 
 /**
  * Timber utility pole with crossarm and sagging wires.
- *
- * Visible along the approach road in the aerial reference — they break the skyline and
- * give the road a sense of following an established route rather than being painted on.
  */
 export function createUtilityPole(opts: { height: number; rng: () => number }): THREE.Group {
   const { height } = opts;
@@ -1375,13 +1569,19 @@ export function createUtilityPole(opts: { height: number; rng: () => number }): 
   const wood = getMaterial('bark_pine');
   const metal = plainMaterials.darkMetal();
 
-  const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.19, height, 8), wood);
+  const pole = new THREE.Mesh(
+    applyCylinderWorldUVs(new THREE.CylinderGeometry(0.13, 0.19, height, 8), 0.16, height, TILE_METRES.bark_pine),
+    wood
+  );
   pole.position.y = height / 2;
   pole.castShadow = true;
   g.add(pole);
 
   // Crossarm
-  const arm = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.11, 0.11), wood);
+  const arm = new THREE.Mesh(
+    applyBoxWorldUVs(new THREE.BoxGeometry(1.9, 0.11, 0.11), TILE_METRES.bark_pine),
+    wood
+  );
   arm.position.y = height - 0.55;
   arm.castShadow = true;
   g.add(arm);
@@ -1390,11 +1590,15 @@ export function createUtilityPole(opts: { height: number; rng: () => number }): 
   for (const sx of [-0.8, 0, 0.8]) {
     const ins = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.07, 0.14, 6), metal);
     ins.position.set(sx, height - 0.44, 0);
+    ins.userData.collisionExclude = true;
     g.add(ins);
   }
 
   // Second, lower crossarm
-  const arm2 = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.09, 0.09), wood);
+  const arm2 = new THREE.Mesh(
+    applyBoxWorldUVs(new THREE.BoxGeometry(1.4, 0.09, 0.09), TILE_METRES.bark_pine),
+    wood
+  );
   arm2.position.y = height - 1.5;
   arm2.castShadow = true;
   g.add(arm2);
@@ -1586,6 +1790,11 @@ let _stumpGeo: THREE.BufferGeometry | null = null;
 function getStumpGeometry(): THREE.BufferGeometry {
   if (_stumpGeo) return _stumpGeo;
   const side = new THREE.CylinderGeometry(1, 1.12, 1, 10, 1, true);
+  const sideUv = side.attributes.uv as THREE.BufferAttribute;
+  for (let i = 0; i < sideUv.count; i++) {
+    sideUv.setXY(i, sideUv.getX(i), sideUv.getY(i) * 0.45);
+  }
+  sideUv.needsUpdate = true;
   side.translate(0, 0.5, 0);
   const top = new THREE.CircleGeometry(1, 14);
   top.rotateX(-Math.PI / 2);
@@ -1594,6 +1803,8 @@ function getStumpGeometry(): THREE.BufferGeometry {
     { geo: side, mat: 0 },
     { geo: top, mat: 1 },
   ]);
+  _stumpGeo.userData.colliderShape = 'cylinder';
+  _stumpGeo.userData.colliderAxis = 'y';
   return _stumpGeo;
 }
 
@@ -1803,4 +2014,155 @@ export function createDirtPatch(size: number, tone: 0 | 1 = 0): THREE.Mesh {
   const m = new THREE.Mesh(new THREE.PlaneGeometry(size, size), mat);
   m.rotation.x = -Math.PI / 2;
   return m;
+}
+
+/**
+ * Realistic climbable supply crate complex for the central compound arena.
+ * Preserves the exact outer footprint [w × h × d] resting at y = 0..h so ledge mantling
+ * and Rapier collisions stay pixel-tight while replacing glowing slate blocks with
+ * weathered lumber-yard timber crates, battens, metal corner bands, and stencils.
+ */
+export function createCompoundSupplyCrate(opts: {
+  w: number;
+  h: number;
+  d: number;
+  seed?: number;
+}): THREE.Group {
+  const { w, h, d, seed = 42 } = opts;
+  const rng = seeded(seed);
+  const g = new THREE.Group();
+  g.name = 'compound-supply-crate';
+
+  const wood = getMaterial('wood_planks');
+  const bark = getMaterial('bark_pine');
+  const metal = getMaterial('corrugated_metal');
+  const darkMetal = plainMaterials.darkMetal();
+
+  const battenThick = 0.11;
+  const inset = 0.04;
+
+  // Build either a tall double-stacked timber supply tower (h >= 3.4 m) or a single heavy crate
+  const tiers: Array<{ bw: number; bh: number; bd: number; baseY: number }> =
+    h >= 3.4
+      ? [
+          { bw: w, bh: 2.2, bd: d, baseY: 0 },
+          { bw: w - 0.16, bh: h - 2.2, bd: d - 0.16, baseY: 2.2 },
+        ]
+      : [{ bw: w, bh: h, bd: d, baseY: 0 }];
+
+  for (let tIdx = 0; tIdx < tiers.length; tIdx++) {
+    const tier = tiers[tIdx];
+    const bodyW = Math.max(0.4, tier.bw - inset * 2);
+    const bodyH = Math.max(0.4, tier.bh - inset);
+    const bodyD = Math.max(0.4, tier.bd - inset * 2);
+
+    const body = new THREE.Mesh(
+      applyBoxWorldUVs(new THREE.BoxGeometry(bodyW, bodyH, bodyD), TILE_METRES.wood_planks),
+      wood
+    );
+    body.position.y = tier.baseY + bodyH * 0.5;
+    body.castShadow = true;
+    body.receiveShadow = true;
+    g.add(body);
+
+    // Top deck plank cap flush at tier top (for the top tier, sits exact at y = h)
+    const capH = 0.08;
+    const cap = new THREE.Mesh(
+      applyBoxWorldUVs(new THREE.BoxGeometry(tier.bw, capH, tier.bd), TILE_METRES.wood_planks),
+      wood
+    );
+    cap.position.y = tier.baseY + tier.bh - capH * 0.5;
+    cap.castShadow = true;
+    cap.receiveShadow = true;
+    g.add(cap);
+
+    // Timber corner posts
+    const postGeo = applyBoxWorldUVs(
+      new THREE.BoxGeometry(battenThick, tier.bh, battenThick),
+      TILE_METRES.bark_pine
+    );
+    for (const sx of [-1, 1]) {
+      for (const sz of [-1, 1]) {
+        const post = new THREE.Mesh(postGeo, bark);
+        post.position.set(
+          sx * (tier.bw * 0.5 - battenThick * 0.5),
+          tier.baseY + tier.bh * 0.5,
+          sz * (tier.bd * 0.5 - battenThick * 0.5)
+        );
+        post.castShadow = true;
+        post.receiveShadow = true;
+        g.add(post);
+      }
+    }
+
+    // Horizontal top & bottom frame rails + iron strapping band
+    for (const railY of [tier.baseY + battenThick * 0.5, tier.baseY + tier.bh - capH - battenThick * 0.5]) {
+      for (const sz of [-1, 1]) {
+        const railFB = new THREE.Mesh(
+          applyBoxWorldUVs(new THREE.BoxGeometry(tier.bw, battenThick, 0.06), TILE_METRES.wood_planks),
+          wood
+        );
+        railFB.position.set(0, railY, sz * (tier.bd * 0.5 - 0.03));
+        railFB.castShadow = true;
+        g.add(railFB);
+      }
+      for (const sx of [-1, 1]) {
+        const railLR = new THREE.Mesh(
+          applyBoxWorldUVs(new THREE.BoxGeometry(0.06, battenThick, tier.bd), TILE_METRES.wood_planks),
+          wood
+        );
+        railLR.position.set(sx * (tier.bw * 0.5 - 0.03), railY, 0);
+        railLR.castShadow = true;
+        g.add(railLR);
+      }
+    }
+
+    // Steel strapping band around the waist of each crate tier
+    const strap = new THREE.Mesh(
+      new THREE.BoxGeometry(tier.bw + 0.01, 0.06, tier.bd + 0.01),
+      tIdx % 2 === 0 ? darkMetal : metal
+    );
+    strap.position.y = tier.baseY + tier.bh * 0.5;
+    strap.userData.collisionExclude = true;
+    g.add(strap);
+
+    // Subtle timber diagonal brace on front & back faces
+    const diagLen = Math.hypot(bodyW * 0.85, bodyH * 0.78);
+    const diagAngle = Math.atan2(bodyH * 0.78, bodyW * 0.85);
+    const diagGeo = applyBoxWorldUVs(new THREE.BoxGeometry(diagLen, 0.09, 0.045), TILE_METRES.wood_planks);
+    for (const sz of [-1, 1]) {
+      const brace = new THREE.Mesh(diagGeo, wood);
+      brace.position.set(0, tier.baseY + tier.bh * 0.5, sz * (bodyD * 0.5 + 0.01));
+      brace.rotation.z = sz > 0 ? diagAngle : -diagAngle;
+      brace.userData.collisionExclude = true;
+      g.add(brace);
+    }
+
+    // Stencil cargo markings on front & back
+    if (tIdx === 0) {
+      const label = rng() > 0.5 ? 'SUPPLY' : 'AMMO 7.62';
+      for (const sz of [-1, 1]) {
+        const stencil = createStencil(label, Math.min(1.4, bodyW * 0.45));
+        stencil.position.set(0, tier.baseY + tier.bh * 0.54, sz * (bodyD * 0.5 + 0.04));
+        if (sz < 0) stencil.rotation.y = Math.PI;
+        stencil.userData.collisionExclude = true;
+        g.add(stencil);
+      }
+    }
+  }
+
+  // Draped canvas tarp strip on one top corner of wider crates (below top y = h plane)
+  if (w >= 3.2 && rng() > 0.35) {
+    const tarpW = Math.min(1.5, w * 0.42);
+    const tarpD = Math.min(1.4, d * 0.48);
+    const tarp = new THREE.Mesh(new THREE.PlaneGeometry(tarpW, tarpD), getMaterial('canvas_tarp'));
+    tarp.rotation.x = -Math.PI / 2;
+    tarp.rotation.z = (rng() - 0.5) * 0.25;
+    tarp.position.set((rng() > 0.5 ? 1 : -1) * (w * 0.22), h + 0.006, 0);
+    tarp.receiveShadow = true;
+    tarp.userData.collisionExclude = true;
+    g.add(tarp);
+  }
+
+  return g;
 }

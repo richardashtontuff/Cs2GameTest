@@ -372,7 +372,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
       )}
 
       {/* Collapsible Bottom Dock Controls Guide */}
-      <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-30 max-w-3xl w-full px-4 pointer-events-none">
+      <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-30 max-w-5xl w-full px-4 pointer-events-none">
         <div className="bg-slate-900/95 border border-slate-800 rounded-2xl shadow-2xl pointer-events-auto overflow-hidden">
           <div className="flex items-center justify-between px-4 py-2 bg-slate-800/80 border-b border-slate-700/60">
             <span className="text-xs font-semibold text-slate-300 tracking-wide">
@@ -388,38 +388,38 @@ export const GameHUD: React.FC<GameHUDProps> = ({
           </div>
 
           {!controlsCollapsed && (
-            <div className="p-3 grid grid-cols-3 sm:grid-cols-7 gap-2 text-xs text-slate-300">
-              <div className="bg-slate-800/60 px-2.5 py-2 rounded-xl border border-slate-700/40 flex items-center justify-between gap-1.5">
+            <div className="p-3 flex flex-wrap items-center justify-center gap-2 text-xs text-slate-300">
+              <div className="bg-slate-800/60 px-2.5 py-2 rounded-xl border border-slate-700/40 flex items-center gap-1.5 whitespace-nowrap">
                 <span className="px-1.5 py-0.5 bg-slate-700 rounded font-mono text-[10px]">WASD</span>
                 <span>Move</span>
               </div>
 
-              <div className="bg-slate-800/60 px-2.5 py-2 rounded-xl border border-slate-700/40 flex items-center justify-between gap-1.5">
+              <div className="bg-slate-800/60 px-2.5 py-2 rounded-xl border border-slate-700/40 flex items-center gap-1.5 whitespace-nowrap">
                 <span className="px-1.5 py-0.5 bg-slate-700 rounded font-mono text-[10px]">SPACE</span>
                 <span>Jump</span>
               </div>
 
-              <div className="bg-slate-800/60 px-2.5 py-2 rounded-xl border border-slate-700/40 flex items-center justify-between gap-1.5">
+              <div className="bg-slate-800/60 px-2.5 py-2 rounded-xl border border-slate-700/40 flex items-center gap-1.5 whitespace-nowrap">
                 <span className="px-1.5 py-0.5 bg-slate-700 rounded font-mono text-[10px]">W / C</span>
                 <span>Climb</span>
               </div>
 
-              <div className="bg-slate-800/60 px-2.5 py-2 rounded-xl border border-slate-700/40 flex items-center justify-between gap-1.5">
+              <div className="bg-slate-800/60 px-2.5 py-2 rounded-xl border border-slate-700/40 flex items-center gap-1.5 whitespace-nowrap">
                 <span className="px-1.5 py-0.5 bg-slate-700 rounded font-mono text-[10px]">Click/F</span>
                 <span>Auto Fire</span>
               </div>
 
-              <div className="bg-slate-800/60 px-2.5 py-2 rounded-xl border border-slate-700/40 flex items-center justify-between gap-1.5">
+              <div className="bg-slate-800/60 px-2.5 py-2 rounded-xl border border-slate-700/40 flex items-center gap-1.5 whitespace-nowrap">
                 <span className="px-1.5 py-0.5 bg-slate-700 rounded font-mono text-[10px]">R</span>
                 <span>Reload</span>
               </div>
 
-              <div className="bg-slate-800/60 px-2.5 py-2 rounded-xl border border-slate-700/40 flex items-center justify-between gap-1.5">
+              <div className="bg-slate-800/60 px-2.5 py-2 rounded-xl border border-slate-700/40 flex items-center gap-1.5 whitespace-nowrap">
                 <span className="px-1.5 py-0.5 bg-slate-700 rounded font-mono text-[10px]">Shift/Ctrl</span>
                 <span>Aim/Crouch</span>
               </div>
 
-              <div className="bg-slate-800/60 px-2.5 py-2 rounded-xl border border-slate-700/40 flex items-center justify-between gap-1.5">
+              <div className="bg-slate-800/60 px-2.5 py-2 rounded-xl border border-slate-700/40 flex items-center gap-1.5 whitespace-nowrap">
                 <span className="px-1.5 py-0.5 bg-slate-700 rounded font-mono text-[10px]">V</span>
                 <span>FPS/TPS</span>
               </div>
