@@ -15,6 +15,7 @@
     "verify": "npm run typecheck && npm run test:collision && npm run test:webgpu && npm run build"
   },
   "dependencies": {
+    "@babylonjs/core": "^9.40.0",
     "@dimforge/rapier3d-compat": "^0.21.0",
     "@google/genai": "^2.4.0",
     "@tailwindcss/vite": "^4.3.3",
@@ -23,6 +24,7 @@
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
     "gl-matrix": "^3.4.4",
+    "jolt-physics": "^1.1.2",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
     "n8ao": "^2.1.1",
