@@ -3,6 +3,7 @@ import { getMaterial, plainMaterials } from './MaterialLibrary';
 import { TILE_METRES } from './TextureLoader';
 import { createTreeGroup } from './Forest';
 import { createWaterSurfaceMaterial } from './WaterShader';
+import { getTexturedNodeMaterial } from './SurfaceNodeMaterials';
 
 /** Scale BoxGeometry / multi-face UVs in real world meters so planks, shingles, and stone never stretch. */
 export function applyBoxWorldUVs(
@@ -753,9 +754,9 @@ export function createCabin(opts: {
   const d = opts.depth ?? 5.5;
   const h = opts.wallHeight ?? 2.9;
   const g = new THREE.Group();
-  const wood = getMaterial('wood_planks');
-  const bark = getMaterial('bark_pine');
-  const shingle = getMaterial('roof_shingle');
+  const wood = getTexturedNodeMaterial('wood_planks', getMaterial('wood_planks'));
+  const bark = getTexturedNodeMaterial('bark_pine', getMaterial('bark_pine'));
+  const shingle = getTexturedNodeMaterial('roof_shingle', getMaterial('roof_shingle'));
   const metal = getMaterial('corrugated_metal');
 
   // Walls as thin boxes so the plank texture reads
