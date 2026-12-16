@@ -16,16 +16,13 @@ import {
 } from '../types';
 import { soundManager } from '../utils/audio';
 import { cloneModelObject } from '../utils/modelClone';
-import type { CampCollisionBounds, CampResult } from '../world/LumberCamp';
-import { buildCampCollisionBounds } from '../world/LumberCamp';
-import { boundingBoxOverrides } from '../world/BoundingBoxOverrides';
-import { BoundingBoxEditor } from '../world/BoundingBoxEditor';
+import type { CampResult } from '../world/LumberCamp';
 import { createAtmosphere, ATMOSPHERE_PRESETS } from '../world/Atmosphere';
 import { loadAuthoredTextures } from '../world/TextureLoader';
 import { RaytracedLightingPipeline } from '../world/RaytracedLightingPipeline';
 import { simplifyWorldObjects } from '../world/PrimitiveWorld';
-import { GAMEPLAY_WORLD_HALF_EXTENT } from '../world/WorldBounds';
 import type { PhysicsWorld } from '../world/PhysicsWorld';
+import { canStartMantle } from '../world/ClimbRules';
 import { useEngineStore } from '../store/useEngineStore';
 
 interface ThreeCanvasProps {
@@ -583,6 +580,7 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
   const playerPosRef = useRef<THREE.Vector3>(new THREE.Vector3(0, 0, 10));
   const playerVelYRef = useRef<number>(0);
   const isJumpingRef = useRef<boolean>(false);
+  const isGroundedRef = useRef<boolean>(true);
   const isAimingRef = useRef<boolean>(false);
   const mantleRef = useRef<MantleState>({
     active: false,
@@ -616,33 +614,11 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
   const ledgeBatchedRef = useRef<THREE.BatchedMesh | null>(null);
   const physicsWorldRef = useRef<PhysicsWorld | null>(null);
   const campRef = useRef<CampResult | null>(null);
-  const campCollisionBoundsRef = useRef<CampCollisionBounds[]>([]);
-  const boundsEditorRef = useRef<BoundingBoxEditor | null>(null);
-  const [boundsEditEnabled, setBoundsEditEnabled] = useState(
-    () => typeof window === 'undefined' || new URLSearchParams(window.location.search).get('editBounds') !== '0'
-  );
-  const [collisionBoxCount, setCollisionBoxCount] = useState(0);
-  const boundsEditEnabledRef = useRef(boundsEditEnabled);
-  boundsEditEnabledRef.current = boundsEditEnabled;
-  const [selectedBoundsSource, setSelectedBoundsSource] = useState<string | null>(null);
-  const [boundsEditMode, setBoundsEditMode] = useState<'translate' | 'rotate' | 'scale'>('translate');
-  const boundsEditModeRef = useRef(boundsEditMode);
-  boundsEditModeRef.current = boundsEditMode;
-  const [boundsLogMessage, setBoundsLogMessage] = useState<string | null>(null);
+  const campCollisionBoundsRef = useRef<CampResult['collisionBounds']>([]);
 
-  /**
-   * Rebuild the Rapier static colliders from the current arena ledges plus camp prop
-   * bounds (with any hand-edited bounding-box overrides applied). Called whenever the
-   * world loads, the arena resets, or a box is edited in the Studio bounds editor.
-   */
+  /** Rebuild static colliders after the camp or arena objects are refreshed. */
   const refreshStaticColliders = () => {
-    const environment = boundingBoxOverrides.apply(campCollisionBoundsRef.current.map((bound) => ({
-      center: bound.center.clone(),
-      halfExtents: bound.halfExtents.clone(),
-      rotation: bound.rotation.clone(),
-      source: bound.source,
-      kind: bound.kind,
-    })));
+    const environment = campCollisionBoundsRef.current;
     physicsWorldRef.current?.setStaticWorldColliders(cratesRef.current, environment);
     useEngineStore.getState().updateTelemetry({
       bvhColliderCount:
@@ -811,17 +787,7 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
         scene.add(camp.root);
         campRef.current = camp;
         campCollisionBoundsRef.current = camp.collisionBounds;
-        setCollisionBoxCount(camp.collisionBounds.length);
         refreshStaticColliders();
-        if (modeRef.current === 'studio' && boundsEditEnabledRef.current) {
-          const editor = new BoundingBoxEditor(scene, camera, renderer.domElement, controls, () => {
-            refreshStaticColliders();
-            setSelectedBoundsSource(boundsEditorRef.current?.getSelectedSource() ?? null);
-          });
-          editor.setBounds(camp.collisionBounds);
-          editor.setMode(boundsEditModeRef.current);
-          boundsEditorRef.current = editor;
-        }
         void loadAuthoredTextures();
       })
       .catch((err) => console.error('Failed to build lumber camp:', err));
@@ -1085,7 +1051,18 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
       );
     };
 
+    const canUseMantle = (ledge: LedgeMatch | null) =>
+      canStartMantle({
+        grounded: isGroundedRef.current,
+        jumping: isJumpingRef.current,
+        hasReachableLedge: Boolean(ledge),
+        hasClimbAnimation: Boolean(actionsMapRef.current['ClimbMantle'] || actionsMapRef.current['Climbing']),
+        alreadyMantling: mantleRef.current.active,
+      });
+
     const startMantle = (ledge: LedgeMatch) => {
+      // Last-line guard: no animation transition or velocity reset is allowed from mid-air.
+      if (!canUseMantle(ledge)) return;
       const hangY = Math.max(0, ledge.crate.height - 2.38);
       const startInHangPose = playerPosRef.current.y >= hangY - 0.15;
       const nextClimbPhase: 'climb_wall' | 'ledge_mantle' = startInHangPose ? 'ledge_mantle' : 'climb_wall';
@@ -1119,28 +1096,12 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
         climbMantleDuration,
       };
       isJumpingRef.current = false;
+      isGroundedRef.current = false;
       playerVelYRef.current = 0;
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
       keysPressedRef.current[e.code] = true;
-
-      // Studio bounds-editor shortcuts (never active during gameplay).
-      const editor = boundsEditorRef.current;
-      if (modeRef.current === 'studio' && boundsEditEnabledRef.current && editor) {
-        if (e.code === 'KeyT') editor.setMode('translate');
-        else if (e.code === 'KeyY') editor.setMode('rotate');
-        else if (e.code === 'KeyU') editor.setMode('scale');
-        else if (e.code === 'KeyL') {
-          // Save log: console output + clipboard copy of every box's dimensions.
-          const report = editor.writeSaveLog();
-          setBoundsLogMessage(`${report.split('\n')[0]} — full log copied to clipboard & console`);
-          window.setTimeout(() => setBoundsLogMessage(null), 4000);
-        } else if (e.code === 'Escape') {
-          editor.select(null);
-          setSelectedBoundsSource(null);
-        }
-      }
 
       if (modeRef.current !== 'game') return;
 
@@ -1163,22 +1124,24 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
           playerPosRef.current.z,
           cratesRef.current
         );
-        if (ledge && !mantleRef.current.active) {
+        if (ledge && canUseMantle(ledge)) {
           startMantle(ledge);
         }
       } else if (e.code === 'Space') {
         e.preventDefault();
-        // If near a climbable ledge, Space triggers instant mantle just like Fortnite!
+        // Space can mantle only from a supported position. While airborne it leaves the
+        // existing jump arc untouched instead of freezing position and holstering the rifle.
         const ledge = findReachableLedge(
           playerPosRef.current.x,
           playerPosRef.current.y,
           playerPosRef.current.z,
           cratesRef.current
         );
-        if (ledge && !mantleRef.current.active && (isJumpingRef.current || ledge.crate.height > playerPosRef.current.y + 1.1)) {
+        if (ledge && canUseMantle(ledge)) {
           startMantle(ledge);
-        } else if (!isJumpingRef.current && !mantleRef.current.active) {
+        } else if (isGroundedRef.current && !isJumpingRef.current && !mantleRef.current.active) {
           isJumpingRef.current = true;
+          isGroundedRef.current = false;
           playerVelYRef.current = 10.2;
           soundManager.playJump();
         }
@@ -1359,7 +1322,9 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
       _fwdVec.set(-Math.sin(yaw), 0, -Math.cos(yaw));
       _rightVec.set(Math.cos(yaw), 0, -Math.sin(yaw));
 
-      const nearLedge = findReachableLedge(pos.x, pos.y, pos.z, cratesRef.current);
+      const nearLedge = isGroundedRef.current && !isJumpingRef.current
+        ? findReachableLedge(pos.x, pos.y, pos.z, cratesRef.current)
+        : null;
       if (Boolean(nearLedge) !== gs.nearLedge) {
         onUpdateGameStateRef.current((prev) => ({ ...prev, nearLedge: Boolean(nearLedge) }));
       }
@@ -1368,7 +1333,7 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
       if (!mantleRef.current.active && nearLedge && forwardInput > 0) {
         const pushingIntoWall =
           _fwdVec.x * -nearLedge.wallNormalX + _fwdVec.z * -nearLedge.wallNormalZ > 0.35;
-        if (pushingIntoWall && (isJumpingRef.current || nearLedge.crate.height > pos.y + 0.5)) {
+        if (pushingIntoWall && nearLedge.crate.height > pos.y + 0.5 && canUseMantle(nearLedge)) {
           startMantle(nearLedge);
         }
       }
@@ -1449,6 +1414,9 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
             pos.set(m.targetX, m.targetY, m.targetZ);
             char.position.copy(pos);
             physicsWorldRef.current?.syncPlayerPosition(pos);
+            isJumpingRef.current = false;
+            isGroundedRef.current = true;
+            playerVelYRef.current = 0;
             if (actionsMapRef.current['Rifle Pull Out']) {
               m.phase = 'reequip';
               m.mantleTime = 0;
@@ -1497,14 +1465,16 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
           pos.set(moved.x, moved.y, moved.z);
           if (moved.grounded && playerVelYRef.current <= 0) {
             isJumpingRef.current = false;
+            isGroundedRef.current = true;
             playerVelYRef.current = 0;
           } else {
+            isGroundedRef.current = false;
             playerVelYRef.current -= 23 * delta;
           }
         } else {
           if (isMoving) {
-            const nextX = THREE.MathUtils.clamp(pos.x + dx, -GAMEPLAY_WORLD_HALF_EXTENT, GAMEPLAY_WORLD_HALF_EXTENT);
-            const nextZ = THREE.MathUtils.clamp(pos.z + dz, -GAMEPLAY_WORLD_HALF_EXTENT, GAMEPLAY_WORLD_HALF_EXTENT);
+            const nextX = pos.x + dx;
+            const nextZ = pos.z + dz;
 
             let blockedX = false;
             let blockedZ = false;
@@ -1532,13 +1502,17 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
           }
 
           if (isJumpingRef.current || pos.y > supportY) {
+            isGroundedRef.current = false;
             pos.y += playerVelYRef.current * delta;
             playerVelYRef.current -= 23 * delta;
             if (pos.y <= supportY) {
               pos.y = supportY;
               isJumpingRef.current = false;
+              isGroundedRef.current = true;
               playerVelYRef.current = 0;
             }
+          } else {
+            isGroundedRef.current = true;
           }
         }
 
@@ -2094,7 +2068,7 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
         isWeaponHolsteredRef.current = false;
         if (characterGroupRef.current) characterGroupRef.current.visible = true;
         if (fpsWeaponRef.current) fpsWeaponRef.current.visible = false;
-        controls.enabled = !Boolean(boundsEditorRef.current?.isDragging);
+        controls.enabled = true;
         controls.update();
 
         if (mixerRef.current) {
@@ -2123,7 +2097,7 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
 
       atmosphereRef.current?.update(elapsed, camera.position);
       if (modeRef.current === 'game') {
-        campRef.current?.update(elapsed, camera.position);
+        campRef.current?.update(elapsed, playerPosRef.current);
       }
 
       const activeMuzzle =
@@ -2220,9 +2194,6 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
       resizeObserver?.disconnect();
       renderer.domElement.removeEventListener('webglcontextlost', handleContextLost);
       renderer.domElement.removeEventListener('webglcontextrestored', handleContextRestored);
-      boundsEditorRef.current?.dispose();
-      boundsEditorRef.current = null;
-      setSelectedBoundsSource(null);
       ledgeBatchedRef.current?.disposeBoundsTree?.();
       ledgeBatchedRef.current?.dispose();
       ledgeBatchedRef.current = null;
@@ -2322,6 +2293,7 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
     physicsWorldRef.current?.syncPlayerPosition(playerPosRef.current);
     playerVelYRef.current = 0;
     isJumpingRef.current = false;
+    isGroundedRef.current = true;
     mantleRef.current.active = false;
     isWeaponHolsteredRef.current = false;
     hitCooldownRef.current = 0;
@@ -2497,44 +2469,6 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
       controls.target.set(0, 1.2, 0);
     }
   }, [mode, gameResetNonce]);
-
-  // 3b. Keep the Studio bounds editor in sync with mode changes: it is available by
-  // default in Studio (or can be hidden with ?editBounds=0), and never overlays gameplay.
-  useEffect(() => {
-    const scene = sceneRef.current;
-    const camera = cameraRef.current;
-    const controls = controlsRef.current;
-    const renderer = rendererRef.current;
-    if (!scene || !camera || !controls || !renderer) return;
-
-    if (mode === 'studio' && boundsEditEnabled) {
-      if (!boundsEditorRef.current) {
-        const camp = campRef.current;
-        if (!camp) return; // creation deferred to the camp-load callback
-        const editor = new BoundingBoxEditor(scene, camera, renderer.domElement, controls, () => {
-          refreshStaticColliders();
-          setSelectedBoundsSource(boundsEditorRef.current?.getSelectedSource() ?? null);
-        });
-        editor.setBounds(camp.collisionBounds);
-        editor.setMode(boundsEditMode);
-        boundsEditorRef.current = editor;
-      } else {
-        boundsEditorRef.current.group.visible = true;
-      }
-    } else if (mode !== 'studio') {
-      if (boundsEditorRef.current) {
-        boundsEditorRef.current.dispose();
-        boundsEditorRef.current = null;
-        setSelectedBoundsSource(null);
-      }
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, boundsEditEnabled]);
-
-  // 3c. Gizmo mode follows the toolbar/keyboard selection.
-  useEffect(() => {
-    boundsEditorRef.current?.setMode(boundsEditMode);
-  }, [boundsEditMode]);
 
   // 4. Mount / switch active 3D model, attach 3rd-person weapon to RightHand, and build animation action map
   useEffect(() => {
@@ -2755,73 +2689,6 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
   return (
     <div className="relative w-full h-full flex-1 overflow-hidden">
       <div ref={containerRef} className="w-full h-full cursor-crosshair" />
-
-      {/* The editor is directly discoverable in 3D Studio; no query-string setup required. */}
-      {mode === 'studio' && (
-        <button
-          onClick={() => setBoundsEditEnabled((enabled) => !enabled)}
-          className="absolute right-4 top-4 z-40 rounded-lg border border-cyan-400/40 bg-slate-950/90 px-4 py-2 text-xs font-semibold text-cyan-100 shadow-xl backdrop-blur transition-colors hover:bg-slate-800"
-          title="Show or hide editable collision boxes for solid world objects"
-        >
-          {boundsEditEnabled ? `Collision Editor · ${collisionBoxCount} boxes` : 'Edit Collisions'}
-        </button>
-      )}
-
-      {mode === 'studio' && boundsEditEnabled && (
-        <div className="absolute bottom-6 left-1/2 z-40 -translate-x-1/2 rounded-xl border border-slate-700 bg-slate-900/90 px-4 py-3 text-xs text-slate-200 shadow-2xl backdrop-blur">
-          <div className="mb-2 flex items-center gap-2 font-semibold uppercase tracking-wide text-slate-400">
-            Bounding Box Editor
-            <span className="font-mono normal-case text-cyan-300">{selectedBoundsSource ?? 'click a wireframe box'}</span>
-          </div>
-          <div className="mb-2 text-[10px] text-slate-400">
-            {collisionBoxCount} solid-object boxes are editable here; terrain, foliage, and decorative non-colliders are omitted.
-          </div>
-          <div className="flex items-center gap-2">
-            {(['translate', 'rotate', 'scale'] as const).map((m) => (
-              <button
-                key={m}
-                onClick={() => setBoundsEditMode(m)}
-                className={`rounded-md px-3 py-1 font-medium capitalize transition-colors ${
-                  boundsEditMode === m ? 'bg-indigo-500 text-white' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
-                }`}
-              >
-                {m}
-              </button>
-            ))}
-            <button
-              onClick={() => {
-                const report = boundsEditorRef.current?.writeSaveLog() ?? boundingBoxOverrides.writeSaveLog(campCollisionBoundsRef.current);
-                setBoundsLogMessage(`${report.split('\n')[0]} — full log copied to clipboard & console`);
-                window.setTimeout(() => setBoundsLogMessage(null), 4000);
-              }}
-              className="rounded-md bg-emerald-600 px-3 py-1 font-medium text-white transition-colors hover:bg-emerald-500"
-              title="Log every bounding box's dimensions to the console and clipboard (shortcut: L)"
-            >
-              Save Log
-            </button>
-            <button
-              onClick={() => {
-                boundsEditorRef.current?.resetSelection();
-                refreshStaticColliders();
-                setSelectedBoundsSource(null);
-              }}
-              className="rounded-md bg-rose-700 px-3 py-1 font-medium text-white transition-colors hover:bg-rose-600"
-            >
-              Reset {selectedBoundsSource ? 'Box' : 'All'}
-            </button>
-          </div>
-          <div className="mt-2 text-[10px] leading-relaxed text-slate-400">
-            Drag empty space to orbit · right-drag to pan · scroll to zoom. Drag a gizmo handle to edit the selected box.
-            <br />T/Y/U changes gizmo mode · L saves dimensions · Esc deselects. All solid-object boxes are cyan; selected is orange.
-          </div>
-        </div>
-      )}
-
-      {boundsLogMessage && (
-        <div className="absolute top-20 left-1/2 z-50 -translate-x-1/2 rounded-lg border border-emerald-500/40 bg-slate-900/95 px-4 py-2 font-mono text-xs text-emerald-300 shadow-xl">
-          {boundsLogMessage}
-        </div>
-      )}
 
       <input
         type="file"

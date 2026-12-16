@@ -49,13 +49,13 @@ Hybrid lighting is the default because it gives the most consistent image and pe
 
 ## Collision bounds
 
-Static lumber-camp solids receive an oriented box collider derived from each mesh's local geometry bounds and complete world transform. Tagged instanced solids (tree trunks, logs, stumps, and scattered stones) receive one box per instance. This avoids giant group-level blockers and keeps rotated parts aligned to their visuals. The continuous Rapier floor covers the rendered ground plane; ground decals, roads, water, foliage, and other non-solid visual layers are excluded. The gameplay crates retain bounds derived from the same dimensions used to build their meshes. Run `npm run test:collision` for transform/instance and Rapier ray-query checks.
+Every solid gameplay prop receives its own oriented collider from its simplified primitive geometry and full world transform; tagged instanced solids (tree trunks, logs, stumps, and scattered stones) receive one per instance. Collider extents fit each primitive rather than enclosing a parent group, with a small minimum only for numerical stability. Non-solid surfaces and decoration (ground, roads, water, foliage, particles, and decals) are intentionally not blockers. Gameplay crates use their authored dimensions. There are no perimeter walls or X/Z movement clamps, so the world has no artificial map edge. Run `npm run test:collision` for shape-fit, transform/instance, unlimited-movement, and Rapier ray-query checks.
 
 ## Primitive blockout
 
 Camp and gameplay meshes are reduced to low-poly boxes, spheres, cylinders, cones, planes, and circles. Each mesh gets typed `userData.kind` and `userData.primitiveKind` tags, a flat category color, and a three-mesh-bvh tree for accelerated ray queries. Physics boxes are derived after simplification, so they bound the rendered primitives. The imported character and AK models are deliberately left as-is. Append `?bounds=1` to show Three.js `BoxHelper` overlays while inspecting the world.
 
-In the app, open **3D Studio** from the top navigation to use the in-scene collision editor. It opens by default and displays a selectable wireframe for every solid camp collision bound; terrain, foliage, and other non-colliding decoration are intentionally omitted. Click a box, then use Translate / Rotate / Scale to edit it; changes persist in local storage and update Rapier colliders. The **Collision Editor** button toggles the overlays. Add `?editBounds=0` to start with the editor hidden.
+The interactive collision-box editor has been removed. `?bounds=1` remains a read-only geometry-bounds inspection overlay; it does not change physics or add map-edge colliders.
 
 ## Project layout
 

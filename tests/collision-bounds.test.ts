@@ -4,6 +4,49 @@ import * as THREE from 'three';
 import { buildCampCollisionBounds } from '../src/world/LumberCamp';
 import { PhysicsWorld } from '../src/world/PhysicsWorld';
 import { simplifyWorldObjects } from '../src/world/PrimitiveWorld';
+import { canStartMantle } from '../src/world/ClimbRules';
+
+test('mantling is blocked in air and requires grounded support plus a usable climb animation', () => {
+  const base = {
+    grounded: true,
+    jumping: false,
+    hasReachableLedge: true,
+    hasClimbAnimation: true,
+    alreadyMantling: false,
+  };
+  assert.equal(canStartMantle(base), true);
+  assert.equal(canStartMantle({ ...base, grounded: false }), false);
+  assert.equal(canStartMantle({ ...base, jumping: true }), false);
+  assert.equal(canStartMantle({ ...base, hasClimbAnimation: false }), false);
+  assert.equal(canStartMantle({ ...base, alreadyMantling: true }), false);
+});
+
+test('simplifier preserves authored texture materials and UV layouts on houses and trees', () => {
+  const root = new THREE.Group();
+  const authored = new THREE.MeshStandardMaterial({ color: 0x8b5a2b, map: new THREE.Texture() });
+  authored.name = 'authored-bark';
+  authored.userData.textureSlot = 'bark_pine';
+  const trunkGeometry = new THREE.CylinderGeometry(0.3, 0.35, 3, 12);
+  const trunk = new THREE.Mesh(trunkGeometry, authored);
+  trunk.name = 'physical-tree-trunk';
+  root.add(trunk);
+  const report = simplifyWorldObjects(root, { buildBvh: false });
+  assert.equal(report.simplifiedMeshes, 0, 'authored textured mesh is left intact');
+  assert.equal(trunk.geometry, trunkGeometry, 'source UVs and geometry remain unchanged');
+  assert.equal(trunk.material, authored, 'shared source material remains registered for texture loading');
+  assert.equal((trunk.material as THREE.MeshStandardMaterial).userData.textureSlot, 'bark_pine');
+});
+
+test('foliage atlas cards retain their shader material and remain excluded from physical colliders', () => {
+  const root = new THREE.Group();
+  const leaves = new THREE.Mesh(new THREE.BoxGeometry(2, 2, 2), new THREE.MeshStandardMaterial({ color: 0x3f7d35 }));
+  leaves.userData.kind = 'flora';
+  root.add(leaves);
+  const report = simplifyWorldObjects(root, { buildBvh: false });
+  assert.equal(report.simplifiedMeshes, 0);
+  assert.equal(leaves.geometry.type, 'BoxGeometry');
+  assert.equal(buildCampCollisionBounds(root).length, 0);
+});
 
 test('buildCampCollisionBounds preserves per-mesh world transforms and physical instances', () => {
   const root = new THREE.Group();
@@ -53,7 +96,7 @@ test('buildCampCollisionBounds preserves per-mesh world transforms and physical 
   assert.ok(bounds.some((bound) => bound.center.distanceTo(new THREE.Vector3(8, 2, 1)) < 1e-5));
 });
 
-test('tree trunk collision stays narrow and remote scenery cannot become an off-map barrier', () => {
+test('tree trunks stay narrow and distant props keep local bounds without a map perimeter', () => {
   const root = new THREE.Group();
   const tree = new THREE.Group();
   tree.name = 'spruce-tree';
@@ -73,10 +116,43 @@ test('tree trunk collision stays narrow and remote scenery cannot become an off-
 
   simplifyWorldObjects(root, { buildBvh: false });
   const bounds = buildCampCollisionBounds(root);
-  assert.equal(bounds.length, 1, 'only the playable tree trunk receives a collision box');
-  assert.match(bounds[0].source, /physical-tree-trunk/);
-  assert.ok(bounds[0].halfExtents.x < 0.3, 'tree trunk must remain a slim cylinder, not include crown branches');
-  assert.ok(bounds[0].halfExtents.z < 0.3, 'tree trunk depth must remain narrow');
+  assert.equal(bounds.length, 2, 'the trunk and distant physical prop both receive a collision box');
+  const trunkBound = bounds.find((bound) => /physical-tree-trunk/.test(bound.source));
+  const remoteBound = bounds.find((bound) => /remote-prop-outside-playable-world/.test(bound.source));
+  assert.ok(trunkBound, 'tree trunk keeps its own collider, separate from the crown');
+  assert.ok(remoteBound, 'world-space location does not silently remove an object collider');
+  assert.ok(Math.abs(remoteBound.center.x - 36) < 1e-5, 'remote collider remains at its authored world position');
+  assert.ok(trunkBound.halfExtents.x < 0.3, 'tree trunk must remain a slim cylinder, not include crown branches');
+  assert.ok(trunkBound.halfExtents.z < 0.3, 'tree trunk depth must remain narrow');
+});
+
+test('primitive collision boxes fit cylinders, spheres, and long props without oversized group bounds', () => {
+  const root = new THREE.Group();
+  const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.25, 0.3, 2.4, 8), new THREE.MeshStandardMaterial());
+  barrel.name = 'physical-barrel';
+  root.add(barrel);
+  const boulder = new THREE.Mesh(new THREE.IcosahedronGeometry(1.2, 1), new THREE.MeshStandardMaterial());
+  boulder.name = 'rock-boulder';
+  boulder.position.x = 4;
+  root.add(boulder);
+  const log = new THREE.Mesh(new THREE.BoxGeometry(3, 0.22, 0.22), new THREE.MeshStandardMaterial());
+  log.name = 'physical-log';
+  log.position.x = 9;
+  root.add(log);
+
+  simplifyWorldObjects(root, { buildBvh: false });
+  const bounds = buildCampCollisionBounds(root);
+  assert.equal(bounds.length, 3, 'every solid primitive object gets a separate collider');
+
+  const barrelBound = bounds.find((bound) => /physical-barrel/.test(bound.source));
+  const boulderBound = bounds.find((bound) => /rock-boulder/.test(bound.source));
+  const logBound = bounds.find((bound) => /physical-log/.test(bound.source));
+  assert.ok(barrelBound && boulderBound && logBound);
+  assert.ok(barrelBound.halfExtents.x <= 0.32 && barrelBound.halfExtents.z <= 0.32);
+  assert.ok(Math.abs(barrelBound.halfExtents.y - 1.2) < 0.02);
+  assert.ok(boulderBound.halfExtents.x <= 1.25 && boulderBound.halfExtents.y <= 1.25);
+  assert.ok(Math.abs(logBound.halfExtents.x - 1.5) < 0.02);
+  assert.ok(logBound.halfExtents.y <= 0.13 && logBound.halfExtents.z <= 0.13);
 });
 
 test('simplifier tags meshes, replaces detailed shapes with low-poly primitives, and creates BoxHelpers', () => {
@@ -130,6 +206,13 @@ test('Rapier installs arena and oriented environment boxes at their expected wor
     const orientedHit = physics.castRay(origin, diagonal, 5);
     assert.ok(orientedHit, 'rotated environment box is ray-queryable');
     assert.ok(Math.abs(orientedHit.distance - 2.5) < 0.05);
+
+    const edgeRay = physics.castRay(new THREE.Vector3(35, 1, 10), new THREE.Vector3(1, 0, 0), 5);
+    assert.equal(edgeRay, null, 'no invisible perimeter wall is installed at the old map edge');
+
+    const unrestricted = physics.movePlayer(new THREE.Vector3(30, 0, 10), { x: 10, y: 0, z: 0 });
+    assert.ok(unrestricted.x > 34, 'player movement has no artificial +/-34 map clamp');
+    assert.ok(Math.abs(unrestricted.x - 40) < 0.05);
   } finally {
     physics.dispose();
   }

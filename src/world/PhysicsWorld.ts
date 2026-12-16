@@ -1,6 +1,5 @@
 import * as THREE from 'three';
 import RAPIER from '@dimforge/rapier3d-compat';
-import { GAMEPLAY_WORLD_HALF_EXTENT } from './WorldBounds';
 
 /**
  * Every static collider in the game is an oriented box — the geometry simplifier has
@@ -180,9 +179,9 @@ export class PhysicsWorld {
     const movement = this.controller.computedMovement();
     const grounded = this.controller.computedGrounded();
 
-    const nextX = THREE.MathUtils.clamp(currentPos.x + movement.x, -GAMEPLAY_WORLD_HALF_EXTENT, GAMEPLAY_WORLD_HALF_EXTENT);
+    const nextX = currentPos.x + movement.x;
     const nextY = Math.max(0, currentPos.y + movement.y);
-    const nextZ = THREE.MathUtils.clamp(currentPos.z + movement.z, -GAMEPLAY_WORLD_HALF_EXTENT, GAMEPLAY_WORLD_HALF_EXTENT);
+    const nextZ = currentPos.z + movement.z;
 
     this.playerBody.setNextKinematicTranslation({
       x: nextX,

@@ -1,14 +1,18 @@
 import * as THREE from 'three';
 import { getMaterial, plainMaterials, registerDerivedSlotMaterial } from './MaterialLibrary';
-import { createFoliageClump, createVegetationField, VEG_CELL, FieldInstance } from './Vegetation';
+import {
+  createFoliageClump,
+  createVegetationField,
+  setVegetationInteractionCenter,
+  VEG_CELL,
+  FieldInstance,
+} from './Vegetation';
 import { createForest, createTreeGroup, TreeInstance } from './Forest';
 import { createDetailGroundMaterial } from './DetailNormal';
 import { createWaterSurfaceMaterial } from './WaterShader';
 import { createTextureMarkers, MarkerHandle, SurfaceSlot } from './TexturePlaceholders';
 import { simplifyWorldObjects } from './PrimitiveWorld';
 import type { PrimitiveWorldReport } from './PrimitiveWorld';
-import { GAMEPLAY_WORLD_HALF_EXTENT } from './WorldBounds';
-import { boundingBoxOverrides } from './BoundingBoxOverrides';
 import {
   createBarrel,
   createBoulder,
@@ -96,8 +100,6 @@ const COLLISION_EXCLUDE_NAME = /ground|terrain|road|water|pond|lily|reed|vegetat
  * instance). Keeping parts independent avoids one broad box around a whole building;
  * world transforms, including rotation and per-instance transforms, are baked into each box.
  * Only explicitly non-solid scenery such as terrain, decals and foliage is omitted.
- * Boxes whose `source` has a hand-edited override in the 3D viewer return the edited
- * values, so designer tweaks flow straight into Rapier colliders on every rebuild.
  */
 export function buildCampCollisionBounds(root: THREE.Group): CampCollisionBounds[] {
   root.updateWorldMatrix(true, true);
@@ -126,19 +128,16 @@ export function buildCampCollisionBounds(root: THREE.Group): CampCollisionBounds
       localSize.x * Math.abs(worldScale.x) * 0.5,
       localSize.y * Math.abs(worldScale.y) * 0.5,
       localSize.z * Math.abs(worldScale.z) * 0.5
-    ).max(new THREE.Vector3(0.035, 0.04, 0.035));
-    // The authored forest and scenery extend well past the playable square. Keeping those
-    // remote props in Rapier creates irrelevant, map-spanning collision clutter; the world
-    // edge itself remains controlled by the shared player clamp at +/- this extent.
-    if (
-      Math.abs(worldCenter.x) > GAMEPLAY_WORLD_HALF_EXTENT ||
-      Math.abs(worldCenter.z) > GAMEPLAY_WORLD_HALF_EXTENT
-    ) return;
+    ).max(new THREE.Vector3(0.015, 0.015, 0.015));
     bounds.push({ center: worldCenter.clone(), halfExtents, rotation: worldRotation.clone(), source, kind });
   };
 
   root.traverse((object) => {
-    if (!(object instanceof THREE.Mesh) || object.userData.collisionExclude === true) return;
+    if (
+      !(object instanceof THREE.Mesh) ||
+      object.userData.collisionExclude === true ||
+      object.userData.kind === 'flora'
+    ) return;
     if (/^(PlaneGeometry|CircleGeometry|RingGeometry)$/.test(object.geometry.type)) return;
     for (let parent: THREE.Object3D | null = object; parent && parent !== root; parent = parent.parent) {
       if (COLLISION_EXCLUDE_NAME.test(parent.name)) return;
@@ -165,7 +164,7 @@ export function buildCampCollisionBounds(root: THREE.Group): CampCollisionBounds
     }
     if (geometry) addBounds(geometry, object.matrixWorld, sourcePath, kind);
   });
-  return boundingBoxOverrides.apply(bounds);
+  return bounds;
 }
 
 interface DriftingLeaf {
@@ -1073,8 +1072,8 @@ export function buildLumberCamp(opts: CampOptions = {}): CampResult {
 
   /* ---------------- Primitive blockout + bounds ---------------- */
 
-  // Convert every camp mesh to a tagged low-poly primitive before deriving colliders.
-  // The OBB generator therefore operates on the exact basic geometry now being rendered.
+  // Simplify untextured solid props, while retaining textured house/tree/ground meshes
+  // and wind-reactive foliage with their authored UVs. Build colliders from final meshes.
   const primitiveReport = simplifyWorldObjects(root, { showBounds: opts.showBounds, buildBvh: true });
   const collisionBounds = buildCampCollisionBounds(root);
 
@@ -1096,13 +1095,18 @@ export function buildLumberCamp(opts: CampOptions = {}): CampResult {
     }
   });
 
+  const update = (elapsed: number, playerPosition: THREE.Vector3) => {
+    leafDrift.update(elapsed, playerPosition);
+    setVegetationInteractionCenter(playerPosition);
+  };
+
   return {
     root,
     markerHandle,
     collisionBounds,
     primitiveReport,
     stats: { meshes, triangles: Math.round(triangles), materials: matSet.size },
-    update: leafDrift.update,
+    update,
     anchors: {
       spawn: new THREE.Vector3(0, 0, 16),
       tower: new THREE.Vector3(0, 0, 0),
