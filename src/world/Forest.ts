@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import CustomShaderMaterial from 'three-custom-shader-material/vanilla';
 import { getMaterial } from './MaterialLibrary';
+import { getTexturedNodeMaterial } from './SurfaceNodeMaterials';
 import {
   ensureVegetationInteractionUniforms,
   getNeedleMaterial,
@@ -351,7 +352,7 @@ export function createForest(trees: TreeInstance[]): THREE.Group {
     else byKey.set(key, [t]);
   }
 
-  const barkMat = getMaterial('bark_pine');
+  const barkMat = getTexturedNodeMaterial('bark_pine', getMaterial('bark_pine'));
   const needleMat = getNeedleMaterial();
   const farMat = getFarFoliageMaterial();
 
@@ -420,7 +421,7 @@ export function createForest(trees: TreeInstance[]): THREE.Group {
 export function createTreeGroup(kind: TreeKind, height: number, rot = 0): THREE.Group {
   const arch = getArchetype(kind);
   const g = new THREE.Group();
-  const trunk = new THREE.Mesh(arch.trunk, getMaterial('bark_pine'));
+  const trunk = new THREE.Mesh(arch.trunk, getTexturedNodeMaterial('bark_pine', getMaterial('bark_pine')));
   trunk.name = 'physical-tree-trunk';
   trunk.castShadow = true;
   trunk.receiveShadow = true;

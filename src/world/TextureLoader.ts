@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { derivedTextureSlots, textureSlots } from './MaterialLibrary';
 import type { SurfaceSlot } from './MaterialLibrary';
+import { createGpuWoodRoughnessTile } from './GpuAlbedo';
 import { applyVegetationRepoTextures } from './Vegetation';
 import { applyGroundLushTextures } from './DetailNormal';
 
@@ -198,6 +199,26 @@ export async function loadAuthoredTextures(): Promise<LoadReport[]> {
     `[textures] ${done}/${report.length} slots using authored textures. ` +
       `Missing: ${report.filter((r) => !r.loaded.includes('albedo')).map((r) => r.slot).join(', ') || 'none'}`
   );
+
+  // The real albedo + normal assets remain authoritative. When WebGPU is available,
+  // compute a small supplemental wood roughness tile once and reuse it in the material
+  // slots that ship without an authored roughness map. The bake is asynchronous and does
+  // not stall the render loop or create per-frame CPU/GPU traffic.
+  void createGpuWoodRoughnessTile().then((tile) => {
+    if (!tile) return;
+    for (const slot of ['bark_pine', 'wood_planks'] as const) {
+      const tileScale = 1 / (TILE_METRES[slot] ?? 2);
+      tile.repeat.set(tileScale, tileScale);
+      const materials = [textureSlots.get(slot), ...(derivedTextureSlots.get(slot) ?? [])];
+      for (const material of materials) {
+        if (!material || material.roughnessMap) continue;
+        material.roughnessMap = tile;
+        material.roughness = 1;
+        material.needsUpdate = true;
+      }
+    }
+  }).catch((error) => console.info('[webgpu] roughness tile skipped; using authored material maps.', error));
+
   return report;
 }
 

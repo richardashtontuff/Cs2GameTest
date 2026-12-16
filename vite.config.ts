@@ -1,5 +1,6 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import typegpu from 'unplugin-typegpu/vite';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +11,7 @@ const projectDir = path.dirname(fileURLToPath(import.meta.url));
 export default defineConfig(() => {
   return {
     plugins: [
+      typegpu(),
       react(),
       tailwindcss(),
       // Copies src/assets into dist/ so root-relative URLs like
