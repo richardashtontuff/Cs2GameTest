@@ -22,6 +22,7 @@ import { loadAuthoredTextures } from '../world/TextureLoader';
 import { RaytracedLightingPipeline } from '../world/RaytracedLightingPipeline';
 import { simplifyWorldObjects } from '../world/PrimitiveWorld';
 import type { PhysicsWorld } from '../world/PhysicsWorld';
+import { canStartMantle } from '../world/ClimbRules';
 import { useEngineStore } from '../store/useEngineStore';
 
 interface ThreeCanvasProps {
@@ -579,6 +580,7 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
   const playerPosRef = useRef<THREE.Vector3>(new THREE.Vector3(0, 0, 10));
   const playerVelYRef = useRef<number>(0);
   const isJumpingRef = useRef<boolean>(false);
+  const isGroundedRef = useRef<boolean>(true);
   const isAimingRef = useRef<boolean>(false);
   const mantleRef = useRef<MantleState>({
     active: false,
@@ -1049,7 +1051,18 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
       );
     };
 
+    const canUseMantle = (ledge: LedgeMatch | null) =>
+      canStartMantle({
+        grounded: isGroundedRef.current,
+        jumping: isJumpingRef.current,
+        hasReachableLedge: Boolean(ledge),
+        hasClimbAnimation: Boolean(actionsMapRef.current['ClimbMantle'] || actionsMapRef.current['Climbing']),
+        alreadyMantling: mantleRef.current.active,
+      });
+
     const startMantle = (ledge: LedgeMatch) => {
+      // Last-line guard: no animation transition or velocity reset is allowed from mid-air.
+      if (!canUseMantle(ledge)) return;
       const hangY = Math.max(0, ledge.crate.height - 2.38);
       const startInHangPose = playerPosRef.current.y >= hangY - 0.15;
       const nextClimbPhase: 'climb_wall' | 'ledge_mantle' = startInHangPose ? 'ledge_mantle' : 'climb_wall';
@@ -1083,6 +1096,7 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
         climbMantleDuration,
       };
       isJumpingRef.current = false;
+      isGroundedRef.current = false;
       playerVelYRef.current = 0;
     };
 
@@ -1110,22 +1124,24 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
           playerPosRef.current.z,
           cratesRef.current
         );
-        if (ledge && !mantleRef.current.active) {
+        if (ledge && canUseMantle(ledge)) {
           startMantle(ledge);
         }
       } else if (e.code === 'Space') {
         e.preventDefault();
-        // If near a climbable ledge, Space triggers instant mantle just like Fortnite!
+        // Space can mantle only from a supported position. While airborne it leaves the
+        // existing jump arc untouched instead of freezing position and holstering the rifle.
         const ledge = findReachableLedge(
           playerPosRef.current.x,
           playerPosRef.current.y,
           playerPosRef.current.z,
           cratesRef.current
         );
-        if (ledge && !mantleRef.current.active && (isJumpingRef.current || ledge.crate.height > playerPosRef.current.y + 1.1)) {
+        if (ledge && canUseMantle(ledge)) {
           startMantle(ledge);
-        } else if (!isJumpingRef.current && !mantleRef.current.active) {
+        } else if (isGroundedRef.current && !isJumpingRef.current && !mantleRef.current.active) {
           isJumpingRef.current = true;
+          isGroundedRef.current = false;
           playerVelYRef.current = 10.2;
           soundManager.playJump();
         }
@@ -1306,7 +1322,9 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
       _fwdVec.set(-Math.sin(yaw), 0, -Math.cos(yaw));
       _rightVec.set(Math.cos(yaw), 0, -Math.sin(yaw));
 
-      const nearLedge = findReachableLedge(pos.x, pos.y, pos.z, cratesRef.current);
+      const nearLedge = isGroundedRef.current && !isJumpingRef.current
+        ? findReachableLedge(pos.x, pos.y, pos.z, cratesRef.current)
+        : null;
       if (Boolean(nearLedge) !== gs.nearLedge) {
         onUpdateGameStateRef.current((prev) => ({ ...prev, nearLedge: Boolean(nearLedge) }));
       }
@@ -1315,7 +1333,7 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
       if (!mantleRef.current.active && nearLedge && forwardInput > 0) {
         const pushingIntoWall =
           _fwdVec.x * -nearLedge.wallNormalX + _fwdVec.z * -nearLedge.wallNormalZ > 0.35;
-        if (pushingIntoWall && (isJumpingRef.current || nearLedge.crate.height > pos.y + 0.5)) {
+        if (pushingIntoWall && nearLedge.crate.height > pos.y + 0.5 && canUseMantle(nearLedge)) {
           startMantle(nearLedge);
         }
       }
@@ -1396,6 +1414,9 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
             pos.set(m.targetX, m.targetY, m.targetZ);
             char.position.copy(pos);
             physicsWorldRef.current?.syncPlayerPosition(pos);
+            isJumpingRef.current = false;
+            isGroundedRef.current = true;
+            playerVelYRef.current = 0;
             if (actionsMapRef.current['Rifle Pull Out']) {
               m.phase = 'reequip';
               m.mantleTime = 0;
@@ -1444,8 +1465,10 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
           pos.set(moved.x, moved.y, moved.z);
           if (moved.grounded && playerVelYRef.current <= 0) {
             isJumpingRef.current = false;
+            isGroundedRef.current = true;
             playerVelYRef.current = 0;
           } else {
+            isGroundedRef.current = false;
             playerVelYRef.current -= 23 * delta;
           }
         } else {
@@ -1479,13 +1502,17 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
           }
 
           if (isJumpingRef.current || pos.y > supportY) {
+            isGroundedRef.current = false;
             pos.y += playerVelYRef.current * delta;
             playerVelYRef.current -= 23 * delta;
             if (pos.y <= supportY) {
               pos.y = supportY;
               isJumpingRef.current = false;
+              isGroundedRef.current = true;
               playerVelYRef.current = 0;
             }
+          } else {
+            isGroundedRef.current = true;
           }
         }
 
@@ -2070,7 +2097,7 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
 
       atmosphereRef.current?.update(elapsed, camera.position);
       if (modeRef.current === 'game') {
-        campRef.current?.update(elapsed, camera.position);
+        campRef.current?.update(elapsed, playerPosRef.current);
       }
 
       const activeMuzzle =
@@ -2266,6 +2293,7 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
     physicsWorldRef.current?.syncPlayerPosition(playerPosRef.current);
     playerVelYRef.current = 0;
     isJumpingRef.current = false;
+    isGroundedRef.current = true;
     mantleRef.current.active = false;
     isWeaponHolsteredRef.current = false;
     hitCooldownRef.current = 0;

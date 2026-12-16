@@ -24,6 +24,8 @@ import { waterSharedUniforms } from './WaterShader';
 
 let atlasCache: THREE.Texture | null = null;
 let materialCache: THREE.MeshStandardMaterial | null = null;
+let vegetationPlayerUniform: { value: THREE.Vector3 } | null = null;
+let vegetationInteractionUniform: { value: number } | null = null;
 let needleAtlasCache: THREE.Texture | null = null;
 let needleMaterialCache: THREE.MeshStandardMaterial | null = null;
 
@@ -251,6 +253,8 @@ export function getVegetationAtlas(): THREE.Texture {
 const WIND_VERT_SHADER = /* glsl */ `
 uniform float uWaterTime;
 uniform float uWindStrength;
+uniform vec3 uPlayerPosition;
+uniform float uInteractionStrength;
 void main() {
   #ifdef USE_INSTANCING
     vec4 wp = modelMatrix * instanceMatrix * vec4(csm_Position, 1.0);
@@ -260,13 +264,22 @@ void main() {
   float heightWeight = clamp(csm_Position.y, 0.0, 1.5);
   float gust = sin(uWaterTime * 1.65 + wp.x * 0.42 + wp.z * 0.37)
              + 0.45 * cos(uWaterTime * 2.9 + wp.z * 0.85);
-  csm_Position.x += gust * uWindStrength * heightWeight;
-  csm_Position.z += gust * (uWindStrength * 0.6) * heightWeight;
+  float playerDistance = distance(wp.xz, uPlayerPosition.xz);
+  float proximity = (1.0 - smoothstep(0.35, 1.45, playerDistance)) * uInteractionStrength;
+  float rustle = sin(uWaterTime * 11.0 + wp.x * 5.1 + wp.z * 4.3);
+  csm_Position.x += gust * uWindStrength * heightWeight + rustle * proximity * heightWeight;
+  csm_Position.z += gust * (uWindStrength * 0.6) * heightWeight + cos(uWaterTime * 9.0 + wp.z * 5.7) * proximity * heightWeight * 0.65;
 }
 `;
 
+function ensureVegetationInteractionUniforms(): void {
+  vegetationPlayerUniform ??= { value: new THREE.Vector3(1e6, 0, 1e6) };
+  vegetationInteractionUniform ??= { value: 0.12 };
+}
+
 export function getVegetationMaterial(): THREE.MeshStandardMaterial {
   if (materialCache) return materialCache;
+  ensureVegetationInteractionUniforms();
   materialCache = new CustomShaderMaterial({
     baseMaterial: THREE.MeshStandardMaterial,
     map: getVegetationAtlas(),
@@ -280,10 +293,17 @@ export function getVegetationMaterial(): THREE.MeshStandardMaterial {
     uniforms: {
       uWaterTime: waterSharedUniforms.uWaterTime,
       uWindStrength: { value: 0.032 },
+      uPlayerPosition: vegetationPlayerUniform!,
+      uInteractionStrength: vegetationInteractionUniform!,
     },
-    cacheKey: () => 'veg-wind-csm-v1',
+    cacheKey: () => 'veg-wind-csm-v2-player-rustle',
   }) as unknown as THREE.MeshStandardMaterial;
   return materialCache;
+}
+
+/** Move the subtle near-player rustle center with the player, not the follow camera. */
+export function setVegetationInteractionCenter(position: THREE.Vector3): void {
+  vegetationPlayerUniform?.value.copy(position);
 }
 
 /* ------------------------------------------------------------------ */
@@ -381,6 +401,7 @@ export function getNeedleAtlas(): THREE.Texture {
 /** Shared needle-card material for tree crowns with subtle wind sway. */
 export function getNeedleMaterial(): THREE.MeshStandardMaterial {
   if (needleMaterialCache) return needleMaterialCache;
+  ensureVegetationInteractionUniforms();
   needleMaterialCache = new CustomShaderMaterial({
     baseMaterial: THREE.MeshStandardMaterial,
     map: getNeedleAtlas(),
@@ -394,8 +415,10 @@ export function getNeedleMaterial(): THREE.MeshStandardMaterial {
     uniforms: {
       uWaterTime: waterSharedUniforms.uWaterTime,
       uWindStrength: { value: 0.008 },
+      uPlayerPosition: vegetationPlayerUniform!,
+      uInteractionStrength: vegetationInteractionUniform!,
     },
-    cacheKey: () => 'needle-wind-csm-v1',
+    cacheKey: () => 'needle-wind-csm-v2-player-rustle',
   }) as unknown as THREE.MeshStandardMaterial;
   return needleMaterialCache;
 }
@@ -435,6 +458,7 @@ export function createFoliageClump(opts: {
 }): THREE.Group {
   const { size, rng } = opts;
   const g = new THREE.Group();
+  g.name = 'foliage-clump';
   const cards = opts.cards ?? (rng() > 0.6 ? 3 : 2);
   const mat = getVegetationMaterial();
 
@@ -445,6 +469,8 @@ export function createFoliageClump(opts: {
     remapUVs(geo, cell, ATLAS_COLS, ATLAS_ROWS);
 
     const card = new THREE.Mesh(geo, mat);
+    card.name = 'foliage-card';
+    card.userData.kind = 'flora';
     card.position.y = size * 0.36;
     card.rotation.y = (i / cards) * Math.PI + rng() * 0.5;
     card.rotation.z = (rng() - 0.5) * 0.12;
@@ -456,6 +482,8 @@ export function createFoliageClump(opts: {
   // Occasional small ground rosette to hide the card bases
   if (rng() > 0.5) {
     const rosette = new THREE.Mesh(new THREE.PlaneGeometry(size * 0.9, size * 0.9), mat);
+    rosette.name = 'foliage-litter-rosette';
+    rosette.userData.kind = 'flora';
     remapUVs(rosette.geometry, VEG_CELL.LITTER, ATLAS_COLS, ATLAS_ROWS);
     rosette.rotation.x = -Math.PI / 2;
     rosette.position.y = 0.03;
@@ -522,6 +550,8 @@ export function createVegetationField(opts: {
   remapUVs(geo, cell, ATLAS_COLS, ATLAS_ROWS);
 
   const mesh = new THREE.InstancedMesh(geo, mat, instances.length);
+  mesh.name = 'vegetation-field';
+  mesh.userData.kind = 'flora';
   mesh.castShadow = opts.castShadow ?? false;
   mesh.receiveShadow = true;
 

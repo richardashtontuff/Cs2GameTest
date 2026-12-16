@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { acceleratedRaycast, computeBoundsTree, disposeBoundsTree } from 'three-mesh-bvh';
+import { registerDerivedSlotMaterial, type SurfaceSlot } from './MaterialLibrary';
 
 /** Semantic type tag written to every simplified mesh's `userData.kind`. */
 export type WorldObjectKind =
@@ -45,23 +46,34 @@ const PALETTE: Record<WorldObjectKind, number> = {
   other: 0xd97706,
 };
 
-const MATERIAL_CACHE = new Map<WorldObjectKind, THREE.MeshStandardMaterial>();
+const MATERIAL_VARIANTS = new WeakMap<THREE.Material, THREE.Material>();
 const TREE_TRUNK_VISUAL_SCALE = 0.4;
 
-function getFlatMaterial(kind: WorldObjectKind): THREE.MeshStandardMaterial {
-  let material = MATERIAL_CACHE.get(kind);
-  if (!material) {
-    material = new THREE.MeshStandardMaterial({
-      color: PALETTE[kind],
-      roughness: 0.86,
-      metalness: kind === 'metal' ? 0.16 : 0.02,
-      flatShading: true,
-      side: THREE.DoubleSide,
-    });
-    material.name = `primitive-blockout:${kind}`;
-    MATERIAL_CACHE.set(kind, material);
+function getTexturedPrimitiveMaterial(sourceMaterial: THREE.Material): THREE.Material {
+  let material = MATERIAL_VARIANTS.get(sourceMaterial);
+  if (material) return material;
+
+  material = sourceMaterial.clone();
+  if ('flatShading' in material) {
+    (material as THREE.MeshStandardMaterial).flatShading = true;
+    material.needsUpdate = true;
   }
+  material.name = `${sourceMaterial.name || sourceMaterial.type}:primitive-textured`;
+  const slot = sourceMaterial.userData.textureSlot;
+  if (typeof slot === 'string' && 'isMeshStandardMaterial' in material) {
+    registerDerivedSlotMaterial(slot as SurfaceSlot, material as THREE.MeshStandardMaterial);
+  }
+  MATERIAL_VARIANTS.set(sourceMaterial, material);
   return material;
+}
+
+function choosePrimaryMaterial(materials: THREE.Material | THREE.Material[]): THREE.Material {
+  const list = Array.isArray(materials) ? materials : [materials];
+  return (
+    list.find((material) => typeof material.userData.textureSlot === 'string') ??
+    list.find((material) => 'map' in material && Boolean(material.map)) ??
+    list[0]
+  );
 }
 
 function describeSource(mesh: THREE.Mesh, root: THREE.Object3D): string {
@@ -74,6 +86,13 @@ function describeSource(mesh: THREE.Mesh, root: THREE.Object3D): string {
 }
 
 function classifyWorldKind(mesh: THREE.Mesh, source: string): WorldObjectKind {
+  const declaredKind = mesh.userData.kind;
+  if (
+    declaredKind === 'terrain' || declaredKind === 'road' || declaredKind === 'water' ||
+    declaredKind === 'flora' || declaredKind === 'timber' || declaredKind === 'stone' ||
+    declaredKind === 'metal' || declaredKind === 'structure' || declaredKind === 'decal' ||
+    declaredKind === 'other'
+  ) return declaredKind;
   const materialList = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
   const materialTags = materialList.flatMap((material) => [
     material.name,
@@ -174,8 +193,8 @@ function installBvhRaycast(): void {
 }
 
 /**
- * Replace detailed meshes with low-poly, tagged primitive equivalents while preserving
- * each source geometry's local bounds and transforms. Imported character/weapon models are
+ * Replace untextured solid meshes with low-poly, tagged primitive equivalents while
+ * preserving UV-authored meshes and natural foliage. Imported character/weapon models are
  * outside the world roots passed here and are therefore left untouched.
  */
 export function simplifyWorldObjects(
@@ -207,6 +226,24 @@ export function simplifyWorldObjects(
     materials.forEach((material) => material.dispose());
     report.boundsHelpers++;
   };
+  const appendObjectHelpers = (object: THREE.Mesh, colorHex: number, source: string) => {
+    if (!helpers) return;
+    if (object instanceof THREE.InstancedMesh) {
+      const proxy = new THREE.Mesh(object.geometry);
+      proxy.matrixAutoUpdate = false;
+      const instanceMatrix = new THREE.Matrix4();
+      const worldMatrix = new THREE.Matrix4();
+      for (let i = 0; i < object.count; i++) {
+        object.getMatrixAt(i, instanceMatrix);
+        worldMatrix.multiplyMatrices(object.matrixWorld, instanceMatrix);
+        proxy.matrix.copy(worldMatrix);
+        proxy.matrixWorld.copy(worldMatrix);
+        appendBoxHelper(proxy, colorHex, `${source}#${i}`);
+      }
+    } else {
+      appendBoxHelper(object, colorHex, source);
+    }
+  };
 
   if (helpers) {
     helpers.name = 'primitive-world-box-helpers';
@@ -226,11 +263,6 @@ export function simplifyWorldObjects(
     }
 
     const geometry = object.geometry;
-    if (options.disposeSourceResources) {
-      sourceGeometries.add(geometry);
-      const sourceMaterialList = Array.isArray(object.material) ? object.material : [object.material];
-      sourceMaterialList.forEach((material) => sourceMaterials.add(material));
-    }
     if (!geometry.boundingBox) geometry.computeBoundingBox();
     const bounds = geometry.boundingBox;
     if (!bounds || bounds.isEmpty()) return;
@@ -243,8 +275,32 @@ export function simplifyWorldObjects(
     object.userData.sourceGeometryType = geometry.type;
     object.userData.kind = kind satisfies WorldObjectKind;
     object.userData.primitiveKind = primitiveKind satisfies PrimitiveKind;
+
+    const sourceMaterialList = Array.isArray(object.material) ? object.material : [object.material];
+
+    // Preserve vegetation cards and every already-textured source mesh. Their UV layouts
+    // are authored for the original geometry; replacing these with generic primitives
+    // discards the carefully scaled UVs (especially on ground, roads, roofs, and trees).
+    // Keeping the original meshes also retains tree branch detail and alpha-cutout leaves.
+    if (kind === 'flora' || sourceMaterialList.some((material) =>
+      typeof material.userData.textureSlot === 'string' || ('map' in material && Boolean(material.map))
+    )) {
+      if (options.buildBvh !== false) {
+        const bvhGeometry = geometry as THREE.BufferGeometry & { boundsTree?: unknown; computeBoundsTree?: (options?: unknown) => unknown };
+        if (!bvhGeometry.boundsTree) bvhGeometry.computeBoundsTree?.();
+      }
+      appendObjectHelpers(object, PALETTE[kind], source);
+      return;
+    }
+
+    const primaryMaterial = choosePrimaryMaterial(object.material);
+    if (options.disposeSourceResources) {
+      sourceGeometries.add(geometry);
+      sourceMaterialList.forEach((material) => sourceMaterials.add(material));
+    }
+
     object.geometry = makePrimitiveGeometry(primitiveKind, center, size, source);
-    object.material = getFlatMaterial(kind);
+    object.material = getTexturedPrimitiveMaterial(primaryMaterial);
     if (options.buildBvh !== false) {
       const bvhGeometry = object.geometry as THREE.BufferGeometry & { computeBoundsTree?: (options?: unknown) => unknown };
       bvhGeometry.computeBoundsTree?.();
@@ -252,23 +308,7 @@ export function simplifyWorldObjects(
 
     report.simplifiedMeshes++;
     report.primitiveCounts[primitiveKind]++;
-    if (helpers) {
-      if (object instanceof THREE.InstancedMesh) {
-        const proxy = new THREE.Mesh(object.geometry);
-        proxy.matrixAutoUpdate = false;
-        const instanceMatrix = new THREE.Matrix4();
-        const worldMatrix = new THREE.Matrix4();
-        for (let i = 0; i < object.count; i++) {
-          object.getMatrixAt(i, instanceMatrix);
-          worldMatrix.multiplyMatrices(object.matrixWorld, instanceMatrix);
-          proxy.matrix.copy(worldMatrix);
-          proxy.matrixWorld.copy(worldMatrix);
-          appendBoxHelper(proxy, PALETTE[kind], `${source}#${i}`);
-        }
-      } else {
-        appendBoxHelper(object, PALETTE[kind], source);
-      }
-    }
+    appendObjectHelpers(object, PALETTE[kind], source);
   });
 
   if (options.disposeSourceResources) {

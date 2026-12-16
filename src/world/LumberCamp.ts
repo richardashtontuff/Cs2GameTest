@@ -1,6 +1,12 @@
 import * as THREE from 'three';
 import { getMaterial, plainMaterials, registerDerivedSlotMaterial } from './MaterialLibrary';
-import { createFoliageClump, createVegetationField, VEG_CELL, FieldInstance } from './Vegetation';
+import {
+  createFoliageClump,
+  createVegetationField,
+  setVegetationInteractionCenter,
+  VEG_CELL,
+  FieldInstance,
+} from './Vegetation';
 import { createForest, createTreeGroup, TreeInstance } from './Forest';
 import { createDetailGroundMaterial } from './DetailNormal';
 import { createWaterSurfaceMaterial } from './WaterShader';
@@ -127,7 +133,11 @@ export function buildCampCollisionBounds(root: THREE.Group): CampCollisionBounds
   };
 
   root.traverse((object) => {
-    if (!(object instanceof THREE.Mesh) || object.userData.collisionExclude === true) return;
+    if (
+      !(object instanceof THREE.Mesh) ||
+      object.userData.collisionExclude === true ||
+      object.userData.kind === 'flora'
+    ) return;
     if (/^(PlaneGeometry|CircleGeometry|RingGeometry)$/.test(object.geometry.type)) return;
     for (let parent: THREE.Object3D | null = object; parent && parent !== root; parent = parent.parent) {
       if (COLLISION_EXCLUDE_NAME.test(parent.name)) return;
@@ -1062,8 +1072,8 @@ export function buildLumberCamp(opts: CampOptions = {}): CampResult {
 
   /* ---------------- Primitive blockout + bounds ---------------- */
 
-  // Convert every camp mesh to a tagged low-poly primitive before deriving colliders.
-  // The OBB generator therefore operates on the exact basic geometry now being rendered.
+  // Simplify untextured solid props, while retaining textured house/tree/ground meshes
+  // and wind-reactive foliage with their authored UVs. Build colliders from final meshes.
   const primitiveReport = simplifyWorldObjects(root, { showBounds: opts.showBounds, buildBvh: true });
   const collisionBounds = buildCampCollisionBounds(root);
 
@@ -1085,13 +1095,18 @@ export function buildLumberCamp(opts: CampOptions = {}): CampResult {
     }
   });
 
+  const update = (elapsed: number, playerPosition: THREE.Vector3) => {
+    leafDrift.update(elapsed, playerPosition);
+    setVegetationInteractionCenter(playerPosition);
+  };
+
   return {
     root,
     markerHandle,
     collisionBounds,
     primitiveReport,
     stats: { meshes, triangles: Math.round(triangles), materials: matSet.size },
-    update: leafDrift.update,
+    update,
     anchors: {
       spawn: new THREE.Vector3(0, 0, 16),
       tower: new THREE.Vector3(0, 0, 0),

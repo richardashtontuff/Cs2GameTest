@@ -4,6 +4,49 @@ import * as THREE from 'three';
 import { buildCampCollisionBounds } from '../src/world/LumberCamp';
 import { PhysicsWorld } from '../src/world/PhysicsWorld';
 import { simplifyWorldObjects } from '../src/world/PrimitiveWorld';
+import { canStartMantle } from '../src/world/ClimbRules';
+
+test('mantling is blocked in air and requires grounded support plus a usable climb animation', () => {
+  const base = {
+    grounded: true,
+    jumping: false,
+    hasReachableLedge: true,
+    hasClimbAnimation: true,
+    alreadyMantling: false,
+  };
+  assert.equal(canStartMantle(base), true);
+  assert.equal(canStartMantle({ ...base, grounded: false }), false);
+  assert.equal(canStartMantle({ ...base, jumping: true }), false);
+  assert.equal(canStartMantle({ ...base, hasClimbAnimation: false }), false);
+  assert.equal(canStartMantle({ ...base, alreadyMantling: true }), false);
+});
+
+test('simplifier preserves authored texture materials and UV layouts on houses and trees', () => {
+  const root = new THREE.Group();
+  const authored = new THREE.MeshStandardMaterial({ color: 0x8b5a2b, map: new THREE.Texture() });
+  authored.name = 'authored-bark';
+  authored.userData.textureSlot = 'bark_pine';
+  const trunkGeometry = new THREE.CylinderGeometry(0.3, 0.35, 3, 12);
+  const trunk = new THREE.Mesh(trunkGeometry, authored);
+  trunk.name = 'physical-tree-trunk';
+  root.add(trunk);
+  const report = simplifyWorldObjects(root, { buildBvh: false });
+  assert.equal(report.simplifiedMeshes, 0, 'authored textured mesh is left intact');
+  assert.equal(trunk.geometry, trunkGeometry, 'source UVs and geometry remain unchanged');
+  assert.equal(trunk.material, authored, 'shared source material remains registered for texture loading');
+  assert.equal((trunk.material as THREE.MeshStandardMaterial).userData.textureSlot, 'bark_pine');
+});
+
+test('foliage atlas cards retain their shader material and remain excluded from physical colliders', () => {
+  const root = new THREE.Group();
+  const leaves = new THREE.Mesh(new THREE.BoxGeometry(2, 2, 2), new THREE.MeshStandardMaterial({ color: 0x3f7d35 }));
+  leaves.userData.kind = 'flora';
+  root.add(leaves);
+  const report = simplifyWorldObjects(root, { buildBvh: false });
+  assert.equal(report.simplifiedMeshes, 0);
+  assert.equal(leaves.geometry.type, 'BoxGeometry');
+  assert.equal(buildCampCollisionBounds(root).length, 0);
+});
 
 test('buildCampCollisionBounds preserves per-mesh world transforms and physical instances', () => {
   const root = new THREE.Group();
